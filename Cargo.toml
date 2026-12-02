@@ -1,0 +1,16 @@
+[package]
+name = "bevy_cpui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Embed CPUI (CPU-rendered immediate-mode UI) into Bevy as a texture panel"
+publish = false
+
+[dependencies]
+bevy = "0.20"
+cpui = "=0.1.2"
+
+[[example]]
+name = "panel_demo"
+path = "examples/panel_demo.rs"
