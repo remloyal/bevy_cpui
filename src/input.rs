@@ -4,8 +4,77 @@ use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
+use crate::config::CpuiInputState;
 use crate::convert;
+use crate::node::CpuiPanel;
 use crate::runtime::CpuiRuntime;
+
+/// Hit-tests the CPUI snapshot at the cursor and updates Bevy's `Pickable`
+/// state for the overlay.
+///
+/// This runs in `PreUpdate`, before the picking backend, using the snapshot
+/// that was presented last frame. Sampling in the render system (after
+/// picking) would leave `Pickable` one frame stale: moving from a CPUI widget
+/// to a Bevy button and clicking immediately would send the first click to the
+/// overlay instead of the button.
+pub(crate) fn hit_test_overlay(
+    mut runtime: Option<NonSendMut<CpuiRuntime>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut panels: Query<&mut Pickable, With<CpuiPanel>>,
+    mut input_state: ResMut<CpuiInputState>,
+) {
+    let Some(runtime) = runtime.as_deref_mut() else {
+        return;
+    };
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    let cursor = window.cursor_position();
+
+    let pointer_over_ui = if runtime.transparent {
+        // Only painted CPUI pixels block the scene/UI behind. The dialog scrim
+        // paints the whole window, so an open modal blocks everything.
+        cursor.is_some_and(|c| snapshot_has_alpha(runtime.target.snapshot(), c, runtime.scale))
+    } else {
+        cursor.is_some_and(|c| {
+            c.x >= 0.0 && c.y >= 0.0 && c.x < runtime.logical_size.x && c.y < runtime.logical_size.y
+        })
+    };
+
+    runtime.pointer_over_ui = pointer_over_ui;
+    input_state.pointer_over_ui = pointer_over_ui;
+    input_state.text_focus = runtime.text_focus;
+
+    if runtime.transparent {
+        for mut pickable in &mut panels {
+            *pickable = if pointer_over_ui {
+                Pickable::default()
+            } else {
+                Pickable::IGNORE
+            };
+        }
+    }
+}
+
+fn snapshot_alpha(snapshot: &cpui::Snapshot, cursor: Vec2, scale: f32) -> u8 {
+    let x = (cursor.x * scale).floor();
+    let y = (cursor.y * scale).floor();
+    if x < 0.0 || y < 0.0 {
+        return 0;
+    }
+    let (x, y) = (x as u32, y as u32);
+    if x >= snapshot.width || y >= snapshot.height {
+        return 0;
+    }
+    snapshot
+        .pixels
+        .get((y * snapshot.width + x) as usize)
+        .map_or(0, |pixel| (pixel >> 24) as u8)
+}
+
+fn snapshot_has_alpha(snapshot: &cpui::Snapshot, cursor: Vec2, scale: f32) -> bool {
+    snapshot_alpha(snapshot, cursor, scale) > 0
+}
 
 /// Forwards Bevy's window/input state into `cpui::Context::input`.
 ///
@@ -28,12 +97,12 @@ pub(crate) fn forward_input(
         return;
     };
 
+    let mut input = cpui::Input::default();
+    input.time = Some(runtime.base + time.elapsed());
+
     let size = runtime.logical_size;
     let cursor = window.cursor_position();
     let inside = cursor.is_some_and(|c| c.x >= 0.0 && c.y >= 0.0 && c.x < size.x && c.y < size.y);
-
-    let mut input = cpui::Input::default();
-    input.time = Some(runtime.base + time.elapsed());
 
     // The panel is anchored at (0, 0), so the window cursor position is already
     // in the panel's local logical coordinates.
@@ -65,7 +134,9 @@ pub(crate) fn forward_input(
     }
     runtime.primary_down = input.down;
 
-    if inside {
+    // In overlay mode, only scroll CPUI when the pointer is over painted UI.
+    let scroll_active = inside && (!runtime.transparent || runtime.pointer_over_ui);
+    if scroll_active {
         let pixels = match scroll.unit {
             MouseScrollUnit::Line => scroll.delta * 32.0,
             MouseScrollUnit::Pixel => scroll.delta,
@@ -84,8 +155,13 @@ pub(crate) fn forward_input(
     input.command = command;
 
     // Always drain the keyboard messages so they cannot be replayed on a later
-    // frame; only apply them while the panel would receive input.
-    let keyboard_active = inside || runtime.text_focus;
+    // frame; only apply them while CPUI owns the keyboard. In overlay mode a
+    // full window would otherwise steal every key from the Bevy app.
+    let keyboard_active = if runtime.transparent {
+        runtime.text_focus || runtime.pointer_over_ui
+    } else {
+        inside || runtime.text_focus
+    };
     for event in keyboard.read() {
         if !keyboard_active || event.state != ButtonState::Pressed {
             continue;

@@ -2,11 +2,24 @@ use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
 
+/// Where CPUI renders and how the Bevy node displays it.
+#[derive(Clone, Debug)]
+pub enum CpuiSurface {
+    /// Opaque sidebar of `width` logical pixels on the left.
+    Panel { width: f32 },
+    /// Full-window transparent overlay.
+    ///
+    /// Requires the cpui fork branch with transparent offscreen support
+    /// (`feat/transparent-offscreen`). The interface background must be
+    /// transparent; the 3D scene shows through pixels with zero alpha.
+    FullWindow,
+}
+
 /// Settings for [`CpuiPlugin`](crate::CpuiPlugin).
 #[derive(Resource, Clone)]
 pub struct CpuiConfig {
-    /// Width of the panel in logical pixels. Clamped to the window width.
-    pub panel_width: f32,
+    /// Panel or full-window overlay.
+    pub surface: CpuiSurface,
     /// Initial CPUI theme. The UI can change it later with `Ui::set_theme`.
     pub theme: cpui::Theme,
     /// Render at this scale instead of the window's scale factor.
@@ -21,12 +34,24 @@ pub struct CpuiConfig {
 impl Default for CpuiConfig {
     fn default() -> Self {
         Self {
-            panel_width: 360.0,
+            surface: CpuiSurface::Panel { width: 360.0 },
             theme: cpui::Theme::dark(),
             scale_override: None,
             log_perf: true,
         }
     }
+}
+
+/// Pointer/keyboard ownership for the current frame.
+///
+/// `Pickable` only gates Bevy picking. Raw `ButtonInput`/keyboard systems must
+/// check this resource when the CPUI overlay should own the input.
+#[derive(Resource, Debug, Default)]
+pub struct CpuiInputState {
+    /// The pointer is over a painted CPUI pixel (or inside the panel).
+    pub pointer_over_ui: bool,
+    /// CPUI has text focus (`FrameOutput::ime`).
+    pub text_focus: bool,
 }
 
 /// Rolling counters for the CPUI render path, logged when `CpuiConfig::log_perf` is on.

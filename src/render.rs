@@ -7,18 +7,20 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::window::{CursorIcon, PrimaryWindow};
 
-use crate::config::{CpuiConfig, CpuiPerf};
+use crate::config::{CpuiConfig, CpuiPerf, CpuiSurface};
 use crate::convert;
 use crate::node::CpuiPanel;
 use crate::runtime::{CpuiApp, CpuiRuntime, CpuiTexture};
 
 /// Turns a CPUI snapshot into a Bevy image.
 ///
-/// CPUI pixels are non-premultiplied sRGB packed as `0xAARRGGBB`. On little
-/// endian machines that is exactly BGRA byte order, which Bevy/wgpu can sample
-/// directly. Alpha is forced opaque because CPUI's offscreen canvas is opaque
-/// anyway and Bevy UI blends straight alpha.
-pub(crate) fn image_from_snapshot(snapshot: &cpui::Snapshot) -> Image {
+/// CPUI pixels are non-premultiplied sRGB packed as `0xAARRGGBB` for opaque
+/// targets. Transparent targets return premultiplied pixels; those are
+/// unpremultiplied here and uploaded as straight-alpha BGRA.
+pub(crate) fn image_from_snapshot(snapshot: &cpui::Snapshot, transparent: bool) -> Image {
+    let mut data = Vec::new();
+    write_pixels(&mut data, &snapshot.pixels, transparent);
+
     let mut image = Image::new(
         Extent3d {
             width: snapshot.width,
@@ -26,7 +28,7 @@ pub(crate) fn image_from_snapshot(snapshot: &cpui::Snapshot) -> Image {
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        bgra_bytes(&snapshot.pixels),
+        data,
         TextureFormat::Bgra8UnormSrgb,
         RenderAssetUsages::default(),
     );
@@ -34,12 +36,38 @@ pub(crate) fn image_from_snapshot(snapshot: &cpui::Snapshot) -> Image {
     image
 }
 
-fn bgra_bytes(pixels: &[u32]) -> Vec<u8> {
-    let mut data = Vec::with_capacity(pixels.len() * 4);
-    for &pixel in pixels {
-        data.extend_from_slice(&(pixel | 0xFF00_0000).to_le_bytes());
+fn write_pixels(data: &mut Vec<u8>, pixels: &[u32], transparent: bool) {
+    data.clear();
+    data.reserve(pixels.len() * 4);
+
+    if transparent {
+        for &pixel in pixels {
+            let a = (pixel >> 24) & 0xff;
+            let r = (pixel >> 16) & 0xff;
+            let g = (pixel >> 8) & 0xff;
+            let b = pixel & 0xff;
+            // Most overlay pixels are either fully transparent (empty) or
+            // fully opaque (widgets); avoid the division in those cases.
+            let (r, g, b) = match a {
+                0 => (0, 0, 0),
+                255 => (r, g, b),
+                _ => (
+                    unpremultiply(r, a),
+                    unpremultiply(g, a),
+                    unpremultiply(b, a),
+                ),
+            };
+            data.extend_from_slice(&[b as u8, g as u8, r as u8, a as u8]);
+        }
+    } else {
+        for &pixel in pixels {
+            data.extend_from_slice(&(pixel | 0xFF00_0000).to_le_bytes());
+        }
     }
-    data
+}
+
+fn unpremultiply(channel: u32, alpha: u32) -> u32 {
+    ((channel * 255 + alpha / 2) / alpha).min(255)
 }
 
 pub(crate) fn render_cpui<A>(
@@ -62,81 +90,138 @@ pub(crate) fn render_cpui<A>(
         return;
     };
 
+    let transparent = matches!(config.surface, CpuiSurface::FullWindow);
+    let (width, height) = match &config.surface {
+        CpuiSurface::Panel { width } => {
+            (width.min(window.width()).max(1.0), window.height().max(1.0))
+        }
+        CpuiSurface::FullWindow => (window.width().max(1.0), window.height().max(1.0)),
+    };
     let scale = config
         .scale_override
         .unwrap_or_else(|| window.scale_factor());
-    let width = config.panel_width.min(window.width()).max(1.0);
-    let height = window.height().max(1.0);
     let size = Vec2::new(width, height);
 
     let resized = (runtime.logical_size - size).abs().max_element() > 0.01
         || (runtime.scale - scale).abs() > 1e-4;
 
-    let mut freshly_uploaded = false;
+    let (output, frame_time, freshly_uploaded) = if resized {
+        if transparent {
+            let mut target = match cpui::Offscreen::new_transparent(width, height, scale) {
+                Ok(target) => target,
+                Err(error) => {
+                    warn!("cpui: failed to create transparent offscreen target: {error}");
+                    return;
+                }
+            };
+            runtime.ctx.input.time = Some(runtime.base + time.elapsed());
+            let start = Instant::now();
+            let output = runtime.ctx.frame(&mut target, &mut user.0);
+            let frame_time = start.elapsed();
 
-    let (output, frame_time) = if resized {
-        let mut target = match cpui::Offscreen::new(width, height, scale) {
-            Ok(target) => target,
-            Err(error) => {
-                warn!("cpui: failed to create offscreen target: {error}");
-                return;
+            let snapshot = target.snapshot();
+            let handle = images.add(image_from_snapshot(snapshot, true));
+            let last_pixels = snapshot.pixels.clone();
+
+            for (mut image_node, mut node) in &mut panels {
+                image_node.image = handle.clone();
+                node.width = percent(100.0);
+                node.height = percent(100.0);
             }
-        };
-        runtime.ctx.input.time = Some(runtime.base + time.elapsed());
-        let start = Instant::now();
-        // A fresh `Offscreen` starts white, while `Context` caches the last
-        // background and skips `set_background` when the theme is unchanged.
-        // Left alone, the widgets repaint into the new target but the root
-        // background stays white. Draw one frame with a contrasting background
-        // to force a full clear, then draw the real theme. The second frame also
-        // ensures the double-buffered presentation is complete.
-        let real_theme = runtime.ctx.theme().clone();
-        let mut contrast = real_theme.clone();
-        contrast.background = if real_theme.background == cpui::Color::hex(0xffffff) {
-            cpui::Color::hex(0x000000)
+            images.remove(&runtime.image);
+
+            runtime.target = target;
+            runtime.image = handle.clone();
+            runtime.logical_size = size;
+            runtime.scale = scale;
+            runtime.transparent = true;
+            runtime.last_pixels = last_pixels;
+            commands.insert_resource(CpuiTexture(handle));
+
+            (output, frame_time, true)
         } else {
-            cpui::Color::hex(0xffffff)
-        };
-        runtime.ctx.set_theme(contrast);
-        target.invalidate();
-        let _ = runtime.ctx.frame(&mut target, &mut user.0);
-        runtime.ctx.set_theme(real_theme);
-        target.invalidate();
-        let output = runtime.ctx.frame(&mut target, &mut user.0);
-        let frame_time = start.elapsed();
+            let mut target = match cpui::Offscreen::new(width, height, scale) {
+                Ok(target) => target,
+                Err(error) => {
+                    warn!("cpui: failed to create offscreen target: {error}");
+                    return;
+                }
+            };
+            runtime.ctx.input.time = Some(runtime.base + time.elapsed());
+            let start = Instant::now();
+            // A fresh `Offscreen` starts white, while `Context` caches the last
+            // background; swap to a contrasting background for one frame, then
+            // draw the real theme. The second frame also completes CPUI's
+            // double-buffered presentation.
+            let real_theme = runtime.ctx.theme().clone();
+            let mut contrast = real_theme.clone();
+            contrast.background = if real_theme.background == cpui::Color::hex(0xffffff) {
+                cpui::Color::hex(0x000000)
+            } else {
+                cpui::Color::hex(0xffffff)
+            };
+            runtime.ctx.set_theme(contrast);
+            target.invalidate();
+            let _ = runtime.ctx.frame(&mut target, &mut user.0);
+            runtime.ctx.set_theme(real_theme);
+            target.invalidate();
+            let output = runtime.ctx.frame(&mut target, &mut user.0);
+            let frame_time = start.elapsed();
 
-        let handle = images.add(image_from_snapshot(target.snapshot()));
-        for (mut image_node, mut node) in &mut panels {
-            image_node.image = handle.clone();
-            // Keep the node in step with the clamped logical width when the
-            // window is narrower than the configured panel.
-            node.width = px(width);
+            let handle = images.add(image_from_snapshot(target.snapshot(), false));
+            for (mut image_node, mut node) in &mut panels {
+                image_node.image = handle.clone();
+                node.width = px(width);
+                node.height = percent(100.0);
+            }
+            images.remove(&runtime.image);
+
+            runtime.target = target;
+            runtime.image = handle.clone();
+            runtime.logical_size = size;
+            runtime.scale = scale;
+            runtime.transparent = false;
+            runtime.last_pixels.clear();
+            commands.insert_resource(CpuiTexture(handle));
+
+            (output, frame_time, true)
         }
-        images.remove(&runtime.image);
-
-        runtime.target = target;
-        runtime.image = handle.clone();
-        runtime.logical_size = size;
-        runtime.scale = scale;
-        commands.insert_resource(CpuiTexture(handle));
-        // The new image already contains this frame's pixels.
-        freshly_uploaded = true;
-
-        (output, frame_time)
     } else {
         runtime.ctx.input.time = Some(runtime.base + time.elapsed());
         let start = Instant::now();
         let output = runtime.ctx.frame(&mut runtime.target, &mut user.0);
-        (output, start.elapsed())
+        (output, start.elapsed(), false)
     };
 
     let start = Instant::now();
     let mut uploaded_bytes = 0u64;
-    // `FrameOutput::drawn` only says the frame was presented; in offscreen mode
-    // it is true every call even when nothing changed. `damaged` is the actual
-    // damage area, so it is the right gate for the copy and texture upload.
-    let dirty = output.damaged > 0.0;
-    if dirty && !freshly_uploaded {
+    if runtime.transparent {
+        // The transparent path has no damage rectangles and always redraws.
+        // Compare the snapshot to the previous one so idle frames skip the
+        // unpremultiply and texture upload.
+        if output.drawn && !freshly_uploaded {
+            let snapshot = runtime.target.snapshot();
+            if snapshot.pixels != runtime.last_pixels {
+                runtime.last_pixels.clear();
+                runtime.last_pixels.extend_from_slice(&snapshot.pixels);
+
+                if let Some(mut image) = images.get_mut(&runtime.image) {
+                    let expected = (snapshot.width, snapshot.height);
+                    let actual = (
+                        image.texture_descriptor.size.width,
+                        image.texture_descriptor.size.height,
+                    );
+                    if expected == actual {
+                        let data = image.data.get_or_insert_with(Vec::new);
+                        write_pixels(data, &snapshot.pixels, true);
+                        uploaded_bytes = data.len() as u64;
+                    } else {
+                        warn!("cpui: transparent snapshot size changed; waiting for resize");
+                    }
+                }
+            }
+        }
+    } else if output.damaged > 0.0 && !freshly_uploaded {
         let snapshot = runtime.target.snapshot();
         if let Some(mut image) = images.get_mut(&runtime.image) {
             let expected = (snapshot.width, snapshot.height);
@@ -148,11 +233,7 @@ pub(crate) fn render_cpui<A>(
                 warn!("cpui: snapshot size {expected:?} does not match image {actual:?}");
             } else {
                 let data = image.data.get_or_insert_with(Vec::new);
-                data.clear();
-                data.reserve(snapshot.pixels.len() * 4);
-                for &pixel in &snapshot.pixels {
-                    data.extend_from_slice(&(pixel | 0xFF00_0000).to_le_bytes());
-                }
+                write_pixels(data, &snapshot.pixels, false);
                 uploaded_bytes = data.len() as u64;
             }
         }

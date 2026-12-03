@@ -25,6 +25,12 @@ pub struct CpuiRuntime {
     pub(crate) logical_size: Vec2,
     pub(crate) scale: f32,
     pub(crate) base: Instant,
+    /// Whether this target preserves alpha (full-window overlay).
+    pub(crate) transparent: bool,
+    /// Whether the pointer was over a painted CPUI pixel last frame.
+    pub(crate) pointer_over_ui: bool,
+    /// Last transparent snapshot, used to skip idle uploads.
+    pub(crate) last_pixels: Vec<u32>,
     /// Whether the primary button was held last frame (for releases outside the panel).
     pub(crate) primary_down: bool,
     /// A release that arrived in the same frame as its press, deferred by one frame.
@@ -44,6 +50,8 @@ impl CpuiRuntime {
         scale: f32,
         base: Instant,
         text_focus: bool,
+        transparent: bool,
+        last_pixels: Vec<u32>,
     ) -> Self {
         Self {
             ctx,
@@ -52,6 +60,9 @@ impl CpuiRuntime {
             logical_size,
             scale,
             base,
+            transparent,
+            pointer_over_ui: false,
+            last_pixels,
             primary_down: false,
             pending_release: false,
             text_focus,

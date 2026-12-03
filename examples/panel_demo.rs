@@ -4,8 +4,11 @@
 //! tabs, cards, fields, text input, textarea, checkbox, switch, radio, toggle
 //! group, slider, range slider, number input, select, combobox, date picker,
 //! color picker, table, tree, accordion, virtual list, badge, kbd, avatar,
-//! alert, progress, spinner, skeleton, dropdown menu, tooltip, alert dialog and
-//! toast.
+//! alert, progress, spinner, skeleton, dropdown menu and tooltip.
+//!
+//! CPUI renders into a **full-window transparent** offscreen: the sidebar is
+//! opaque, the rest of the window is transparent, and the CPUI `alert_dialog`
+//! scrim dims the 3D scene behind the whole window.
 //!
 //! Run with:
 //!
@@ -14,8 +17,9 @@
 //! ```
 
 use bevy::prelude::*;
+use bevy::ui_widgets::{Activate, Button};
 use bevy::winit::WinitSettings;
-use bevy_cpui::{CpuiApp, CpuiConfig, CpuiPlugin};
+use bevy_cpui::{CpuiApp, CpuiConfig, CpuiPlugin, CpuiSurface};
 
 #[derive(Component)]
 struct Spinner;
@@ -52,7 +56,6 @@ struct DemoUi {
     tree_selected: Option<u32>,
     // Overlays.
     confirm_delete: bool,
-    toast_open: bool,
 }
 
 impl Default for DemoUi {
@@ -79,7 +82,6 @@ impl Default for DemoUi {
             table_row: Some(2),
             tree_selected: Some(2),
             confirm_delete: false,
-            toast_open: false,
         }
     }
 }
@@ -87,63 +89,72 @@ impl Default for DemoUi {
 impl cpui::App for DemoUi {
     fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
         let dark_before = self.dark;
+        let sidebar_bg = ui.theme().background.alpha(1.0);
 
-        ui.column().w_fill().h_fill().p(12).gap(10).children(|ui| {
-            ui.menu_bar().children(|ui| {
-                ui.menu("File").children(|ui| {
-                    if ui.menu_item("New window").clicked() {
-                        self.last_action = "New window".into();
-                    }
-                    if ui.menu_item("Save").clicked() {
-                        self.last_action = "Save".into();
-                    }
-                });
-                ui.menu("Edit").children(|ui| {
-                    if ui.menu_item("Duplicate").clicked() {
-                        self.last_action = "Duplicate".into();
-                    }
-                    if ui.menu_item("Delete").clicked() {
-                        self.confirm_delete = true;
-                    }
-                });
-                ui.menu("Help").children(|ui| {
-                    ui.menu_item("About CPUI");
-                });
-            });
+        ui.row().w_fill().h_fill().children(|ui| {
+            ui.column()
+                .w(440.0)
+                .h_fill()
+                .bg(sidebar_bg)
+                .p(12)
+                .gap(10)
+                .children(|ui| {
+                    ui.menu_bar().children(|ui| {
+                        ui.menu("File").children(|ui| {
+                            if ui.menu_item("New window").clicked() {
+                                self.last_action = "New window".into();
+                            }
+                            if ui.menu_item("Save").clicked() {
+                                self.last_action = "Save".into();
+                            }
+                        });
+                        ui.menu("Edit").children(|ui| {
+                            if ui.menu_item("Duplicate").clicked() {
+                                self.last_action = "Duplicate".into();
+                            }
+                            if ui.menu_item("Delete").clicked() {
+                                self.confirm_delete = true;
+                            }
+                        });
+                        ui.menu("Help").children(|ui| {
+                            ui.menu_item("About CPUI");
+                        });
+                    });
 
-            ui.row().w_fill().gap(8).children(|ui| {
-                if ui
-                    .button(format_args!("Count: {}", self.count))
-                    .primary()
-                    .clicked()
-                {
-                    self.count += 1;
-                }
-                if ui.button("Reset").clicked() {
-                    self.count = 0;
-                }
-                ui.checkbox(&mut self.spin, "Spin");
-                ui.checkbox(&mut self.dark, "Dark");
-            });
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        if ui
+                            .button(format_args!("Count: {}", self.count))
+                            .primary()
+                            .clicked()
+                        {
+                            self.count += 1;
+                        }
+                        if ui.button("Reset").clicked() {
+                            self.count = 0;
+                        }
+                        ui.checkbox(&mut self.spin, "Spin");
+                        ui.checkbox(&mut self.dark, "Dark");
+                    });
 
-            ui.tabs(
-                &mut self.tab,
-                &[(0, "Basics"), (1, "Inputs"), (2, "Data"), (3, "Overlays")],
-            );
+                    ui.tabs(
+                        &mut self.tab,
+                        &[(0, "Basics"), (1, "Inputs"), (2, "Data"), (3, "Overlays")],
+                    );
 
-            // Keying the subtree gives every tab its own scroll offset and
-            // focus state instead of sharing one scroll area across tabs.
-            let tab = self.tab;
-            ui.key(tab, |ui| {
-                ui.scroll().w_fill().h_fill().children(|ui| {
-                    ui.column().w_fill().gap(12).children(|ui| match tab {
-                        0 => self.basics(ui),
-                        1 => self.inputs(ui),
-                        2 => self.data(ui),
-                        _ => self.overlays(ui),
+                    // Keying the subtree gives every tab its own scroll offset and
+                    // focus state instead of sharing one scroll area across tabs.
+                    let tab = self.tab;
+                    ui.key(tab, |ui| {
+                        ui.scroll().w_fill().h_fill().children(|ui| {
+                            ui.column().w_fill().gap(12).children(|ui| match tab {
+                                0 => self.basics(ui),
+                                1 => self.inputs(ui),
+                                2 => self.data(ui),
+                                _ => self.overlays(ui),
+                            });
+                        });
                     });
                 });
-            });
         });
 
         if std::mem::take(&mut self.confirm_delete) {
@@ -151,7 +162,10 @@ impl cpui::App for DemoUi {
         }
         let dialog = ui
             .alert_dialog("confirm-delete", "Delete this file?")
-            .description("This dialog is part of the CPUI layer, not a Bevy UI node.")
+            .description(
+                "This dialog is drawn by CPUI over the transparent full-window surface. \
+                 The 3D scene shows through the scrim.",
+            )
             .cancel("Cancel")
             .confirm("Delete")
             .danger();
@@ -159,18 +173,16 @@ impl cpui::App for DemoUi {
             self.last_action = "Deleted".into();
         }
 
-        if self.toast_open {
-            ui.toast("Saved").key("saved").persistent();
-        } else {
-            ui.close_toast("saved");
-        }
-
         if dark_before != self.dark {
-            ui.set_theme(if self.dark {
+            let mut theme = if self.dark {
                 cpui::Theme::dark()
             } else {
                 cpui::Theme::light()
-            });
+            };
+            // Keep the root background transparent so the 3D scene shows
+            // through everywhere outside widgets.
+            theme.background = theme.background.alpha(0.0);
+            ui.set_theme(theme);
         }
     }
 }
@@ -354,14 +366,6 @@ impl DemoUi {
                 if ui.button("Alert dialog…").outline().clicked() {
                     self.confirm_delete = true;
                 }
-                if ui.button("Show toast").primary().clicked() {
-                    self.toast_open = true;
-                    self.last_action = "Toast shown".into();
-                }
-                if ui.button("Hide toast").clicked() {
-                    self.toast_open = false;
-                    self.last_action = "Toast hidden".into();
-                }
                 let more = ui.button("Actions").outline().response();
                 ui.dropdown_menu(&more).children(|ui| {
                     ui.menu_label("Row 7");
@@ -399,6 +403,14 @@ impl DemoUi {
 }
 
 fn main() {
+    // `CPUI_PANEL=1` runs the original opaque-sidebar mode; otherwise the demo
+    // uses the transparent full-window overlay.
+    let surface = if std::env::var_os("CPUI_PANEL").is_some() {
+        CpuiSurface::Panel { width: 440.0 }
+    } else {
+        CpuiSurface::FullWindow
+    };
+
     App::new()
         // Keep animating and processing clicks even while the window is not
         // focused; the default low-power mode is easy to mistake for dropped input.
@@ -414,12 +426,12 @@ fn main() {
         .add_plugins(CpuiPlugin::new(
             DemoUi::default(),
             CpuiConfig {
-                panel_width: 440.0,
+                surface,
                 ..CpuiConfig::default()
             },
         ))
         .add_systems(Startup, setup_scene)
-        .add_systems(Update, (spin_cube, sync_bevy_hud))
+        .add_systems(Update, (spin_cube, sync_bevy_hud).chain())
         .run();
 }
 
@@ -468,6 +480,32 @@ fn setup_scene(
             ..default()
         },
     ));
+
+    // Clickable Bevy UI control in the transparent part of the overlay. It
+    // proves that unpainted CPUI pixels pass pointer picking through.
+    commands
+        .spawn((
+            Button,
+            Node {
+                position_type: PositionType::Absolute,
+                right: px(16.0),
+                top: px(52.0),
+                padding: UiRect::axes(px(12.0), px(6.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.18, 0.20, 0.24)),
+            Pickable::default(),
+        ))
+        .observe(|_: On<Activate>, mut ui: ResMut<CpuiApp<DemoUi>>| {
+            ui.0.last_action = "Bevy button".into();
+        })
+        .with_children(|button| {
+            button.spawn((
+                Text::new("Bevy button"),
+                TextFont::from_font_size(px(13.0)),
+                TextColor::WHITE,
+            ));
+        });
 }
 
 fn spin_cube(

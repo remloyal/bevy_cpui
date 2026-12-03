@@ -2,11 +2,12 @@ use std::sync::Mutex;
 
 use bevy::asset::Assets;
 use bevy::input::InputSystems;
+use bevy::picking::PickingSystems;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
-use crate::config::{CpuiConfig, CpuiPerf};
-use crate::input::forward_input;
+use crate::config::{CpuiConfig, CpuiInputState, CpuiPerf, CpuiSurface};
+use crate::input::{forward_input, hit_test_overlay};
 use crate::node::panel_bundle;
 use crate::render::{image_from_snapshot, render_cpui};
 use crate::runtime::{CpuiApp, CpuiRuntime, CpuiTexture};
@@ -53,11 +54,20 @@ impl<A: cpui::App + Send + Sync + 'static> Plugin for CpuiPlugin<A> {
         app.insert_resource(CpuiApp(inner.app));
         app.insert_resource(inner.config);
         app.init_resource::<CpuiPerf>();
+        app.init_resource::<CpuiInputState>();
 
         app.add_systems(Startup, setup_cpui::<A>);
         app.add_systems(
             PreUpdate,
-            forward_input.after(InputSystems).in_set(CpuiSystems::Input),
+            (
+                // Must run before the picking backend so the current cursor is
+                // tested against the frame that is actually on screen.
+                hit_test_overlay
+                    .before(PickingSystems::ProcessInput)
+                    .before(forward_input),
+                forward_input.after(InputSystems),
+            )
+                .in_set(CpuiSystems::Input),
         );
         app.add_systems(PostUpdate, render_cpui::<A>.in_set(CpuiSystems::Render));
     }
@@ -68,15 +78,16 @@ fn setup_cpui<A>(world: &mut World)
 where
     A: cpui::App + Send + Sync + 'static,
 {
-    let (panel_width, theme, scale_override, log_perf) = {
+    let (surface, theme, scale_override, log_perf) = {
         let config = world.resource::<CpuiConfig>();
         (
-            config.panel_width,
+            config.surface.clone(),
             config.theme.clone(),
             config.scale_override,
             config.log_perf,
         )
     };
+    let transparent = matches!(surface, CpuiSurface::FullWindow);
 
     let (width, height, scale) = {
         let mut query = world.query_filtered::<&Window, With<PrimaryWindow>>();
@@ -84,14 +95,28 @@ where
             error!("cpui: no primary window; the panel was not created");
             return;
         };
+        let width = match &surface {
+            CpuiSurface::Panel { width } => width.min(window.width()),
+            CpuiSurface::FullWindow => window.width(),
+        };
         (
-            panel_width.min(window.width()).max(1.0),
+            width.max(1.0),
             window.height().max(1.0),
             scale_override.unwrap_or_else(|| window.scale_factor()),
         )
     };
 
-    let mut target = match cpui::Offscreen::new(width, height, scale) {
+    let mut theme = theme;
+    if transparent {
+        // Empty areas must have zero alpha so the 3D scene shows through.
+        theme.background = theme.background.alpha(0.0);
+    }
+
+    let mut target = match if transparent {
+        cpui::Offscreen::new_transparent(width, height, scale)
+    } else {
+        cpui::Offscreen::new(width, height, scale)
+    } {
         Ok(target) => target,
         Err(error) => {
             error!("cpui: failed to create offscreen target: {error}");
@@ -106,20 +131,35 @@ where
     ctx.input.time = Some(base);
     let output = {
         let mut user = world.resource_mut::<CpuiApp<A>>();
-        // Same as the resize path: the first frame on a fresh offscreen can be
-        // partial because CPUI double-buffers its presentation.
-        target.invalidate();
-        let _ = ctx.frame(&mut target, &mut user.0);
-        target.invalidate();
-        ctx.frame(&mut target, &mut user.0)
+        if transparent {
+            ctx.frame(&mut target, &mut user.0)
+        } else {
+            // The first frame on a fresh offscreen can be partial because CPUI
+            // double-buffers its presentation.
+            target.invalidate();
+            let _ = ctx.frame(&mut target, &mut user.0);
+            target.invalidate();
+            ctx.frame(&mut target, &mut user.0)
+        }
     };
 
-    let handle = {
+    let (handle, last_pixels) = {
+        let snapshot = target.snapshot();
+        let last_pixels = if transparent {
+            snapshot.pixels.clone()
+        } else {
+            Vec::new()
+        };
         let mut images = world.resource_mut::<Assets<Image>>();
-        images.add(image_from_snapshot(target.snapshot()))
+        let handle = images.add(image_from_snapshot(snapshot, transparent));
+        (handle, last_pixels)
     };
 
-    world.spawn(panel_bundle(handle.clone(), width));
+    world.spawn(panel_bundle(
+        handle.clone(),
+        if transparent { None } else { Some(width) },
+        transparent,
+    ));
     world.insert_resource(CpuiTexture(handle.clone()));
     world.insert_non_send(CpuiRuntime::new(
         ctx,
@@ -129,6 +169,8 @@ where
         scale,
         base,
         output.ime,
+        transparent,
+        last_pixels,
     ));
     world.resource_mut::<CpuiPerf>().log_perf = log_perf;
 }

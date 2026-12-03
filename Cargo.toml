@@ -11,6 +11,13 @@ publish = false
 bevy = "0.20"
 cpui = "=0.1.2"
 
+# Transparent Offscreen support lives on the cpui fork branch
+# `feat/transparent-offscreen` (https://github.com/remloyal/cpui).
+# Switch these to `git = ..., branch = ...` once the branch is pushed.
+[patch.crates-io]
+cpui = { path = "../cpui/crates/cpui" }
+cpui-render = { path = "../cpui/crates/cpui-render" }
+
 [[example]]
 name = "panel_demo"
 path = "examples/panel_demo.rs"

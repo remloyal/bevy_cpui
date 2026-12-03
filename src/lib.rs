@@ -6,8 +6,13 @@
 //! an offscreen buffer every frame, copies the pixels into a Bevy `Image`, and shows
 //! that image in a UI panel.
 //!
-//! CPUI's offscreen canvases are opaque, so the panel is meant to be a sidebar or
-//! toolbar rather than a full-window transparent overlay.
+//! Two surfaces are available through [`CpuiSurface`]:
+//!
+//! - [`CpuiSurface::Panel`] renders an opaque sidebar ([`Offscreen::new`]).
+//! - [`CpuiSurface::FullWindow`] renders a transparent full-window overlay
+//!   ([`Offscreen::new_transparent`]); the scene shows through empty pixels and
+//!   Bevy picking passes through them. This requires the cpui fork branch
+//!   `feat/transparent-offscreen`.
 //!
 //! ```no_run
 //! use bevy::prelude::*;
@@ -28,6 +33,8 @@
 //! ```
 //!
 //! [`App`]: cpui::App
+//! [`Offscreen::new`]: cpui::Offscreen::new
+//! [`Offscreen::new_transparent`]: cpui::Offscreen::new_transparent
 
 mod config;
 mod convert;
@@ -37,7 +44,7 @@ mod plugin;
 mod render;
 mod runtime;
 
-pub use config::{CpuiConfig, CpuiPerf};
+pub use config::{CpuiConfig, CpuiInputState, CpuiPerf, CpuiSurface};
 pub use plugin::{CpuiPlugin, CpuiSystems};
 pub use runtime::{CpuiApp, CpuiRuntime, CpuiTexture};
 
