@@ -4,7 +4,7 @@ use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
-use crate::config::CpuiInputState;
+use crate::config::{CpuiConfig, CpuiInputState};
 use crate::convert;
 use crate::node::CpuiPanel;
 use crate::runtime::CpuiRuntime;
@@ -87,6 +87,7 @@ pub(crate) fn forward_input(
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     scroll: Res<AccumulatedMouseScroll>,
+    config: Res<CpuiConfig>,
     mut keyboard: MessageReader<KeyboardInput>,
     time: Res<Time<Real>>,
 ) {
@@ -159,7 +160,7 @@ pub(crate) fn forward_input(
     // frame; only apply them while CPUI owns the keyboard. In overlay mode a
     // full window would otherwise steal every key from the Bevy app.
     let keyboard_active = if runtime.transparent {
-        runtime.text_focus || runtime.pointer_over_ui
+        runtime.text_focus || (config.keyboard_over_pointer && runtime.pointer_over_ui)
     } else {
         inside || runtime.text_focus
     };

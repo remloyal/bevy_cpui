@@ -10,7 +10,7 @@ use bevy::render::RenderSystems;
 use bevy::render::extract_resource::ExtractResourcePlugin;
 use bevy::window::PrimaryWindow;
 
-use crate::config::{CpuiConfig, CpuiInputState, CpuiPerf, CpuiSurface};
+use crate::config::{CpuiAppearance, CpuiConfig, CpuiInputState, CpuiPerf, CpuiSurface};
 use crate::input::{forward_input, hit_test_overlay};
 use crate::node::panel_bundle;
 use crate::render::{CpuiPatch, flush_cpui_patch, image_from_snapshot, render_cpui};
@@ -56,7 +56,9 @@ impl<A: cpui::App + Send + Sync + 'static> Plugin for CpuiPlugin<A> {
             .expect("CpuiPlugin can only be added to one App");
 
         app.insert_resource(CpuiApp(inner.app));
+        let appearance = CpuiAppearance::from_theme(inner.config.theme.clone());
         app.insert_resource(inner.config);
+        app.insert_resource(appearance);
         app.init_resource::<CpuiPerf>();
         app.init_resource::<CpuiInputState>();
         app.init_resource::<CpuiPatch>();
@@ -137,6 +139,7 @@ where
     // Offscreen hosts still present a single logical window; declaring it lets
     // window-anchored overlays (toasts, popups) resolve their placement.
     ctx.set_windows(cpui::Window::MAIN, &[cpui::Window::MAIN]);
+    world.resource::<CpuiAppearance>().apply(&mut ctx);
     ctx.input.time = Some(base);
     let output = {
         let mut user = world.resource_mut::<CpuiApp<A>>();

@@ -44,7 +44,7 @@ mod plugin;
 mod render;
 mod runtime;
 
-pub use config::{CpuiConfig, CpuiInputState, CpuiPerf, CpuiSurface};
+pub use config::{CpuiAppearance, CpuiConfig, CpuiInputState, CpuiPerf, CpuiSurface};
 pub use plugin::{CpuiPlugin, CpuiSystems};
 pub use runtime::{CpuiApp, CpuiRuntime, CpuiTexture};
 

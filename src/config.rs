@@ -20,13 +20,21 @@ pub enum CpuiSurface {
 pub struct CpuiConfig {
     /// Panel or full-window overlay.
     pub surface: CpuiSurface,
-    /// Initial CPUI theme. The UI can change it later with `Ui::set_theme`.
+    /// Initial CPUI theme used to build the first context.
+    ///
+    /// Runtime theme changes go through [`CpuiAppearance`].
     pub theme: cpui::Theme,
     /// Render at this scale instead of the window's scale factor.
     ///
     /// The texture is still displayed at logical size, so lowering this trades
     /// sharpness for CPU time and upload bandwidth.
     pub scale_override: Option<f32>,
+    /// Forward keyboard input while the pointer is over painted UI.
+    ///
+    /// Disable this for HUD cards so that hovering a card does not steal
+    /// application shortcuts; text fields still receive keyboard input through
+    /// `text_focus`.
+    pub keyboard_over_pointer: bool,
     /// Log average frame/copy/upload timings every two seconds.
     pub log_perf: bool,
 }
@@ -37,7 +45,59 @@ impl Default for CpuiConfig {
             surface: CpuiSurface::Panel { width: 360.0 },
             theme: cpui::Theme::dark(),
             scale_override: None,
+            keyboard_over_pointer: true,
             log_perf: true,
+        }
+    }
+}
+
+/// Light/dark themes and the appearance policy shared by the CPUI context.
+///
+/// Any system may mutate this resource; the render system applies it before
+/// the next frame and forces that frame even when idle skipping is enabled.
+#[derive(Resource, Clone)]
+pub struct CpuiAppearance {
+    pub light: cpui::Theme,
+    pub dark: cpui::Theme,
+    pub mode: cpui::Appearance,
+    /// Used when `mode` is [`cpui::Appearance::System`].
+    pub system_dark: bool,
+}
+
+impl CpuiAppearance {
+    pub(crate) fn apply(&self, ctx: &mut cpui::Context) {
+        ctx.set_themes(self.light.clone(), self.dark.clone());
+        ctx.set_system_dark(self.system_dark);
+        ctx.set_appearance(self.mode);
+    }
+
+    /// Starts from one theme, keeping the opposite default theme available.
+    pub fn from_theme(theme: cpui::Theme) -> Self {
+        let dark = theme.is_dark();
+        Self {
+            light: if dark {
+                cpui::Theme::light()
+            } else {
+                theme.clone()
+            },
+            dark: if dark { theme } else { cpui::Theme::dark() },
+            mode: if dark {
+                cpui::Appearance::Dark
+            } else {
+                cpui::Appearance::Light
+            },
+            system_dark: false,
+        }
+    }
+}
+
+impl Default for CpuiAppearance {
+    fn default() -> Self {
+        Self {
+            light: cpui::Theme::light(),
+            dark: cpui::Theme::dark(),
+            mode: cpui::Appearance::Dark,
+            system_dark: false,
         }
     }
 }
