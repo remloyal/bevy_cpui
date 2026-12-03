@@ -373,9 +373,9 @@ pub(crate) fn render_cpui<A>(
                 );
                 let rect = dirty_bounds(&runtime.last_pixels, &snapshot.pixels, snapshot.width)
                     .unwrap_or(full);
+                let bbox_area = u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1);
+                let full_area = u64::from(snapshot.width) * u64::from(snapshot.height);
                 if perf.dirty_stats {
-                    let bbox_area = u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1);
-                    let full_area = u64::from(snapshot.width) * u64::from(snapshot.height);
                     perf.record_dirty_bbox(bbox_area, full_area);
                 }
 
@@ -386,7 +386,25 @@ pub(crate) fn render_cpui<A>(
                         image.texture_descriptor.size.height,
                     )
                 });
-                if actual == Some(expected) {
+                if bbox_area * 2 >= full_area {
+                    // A large change is cheaper as a normal full-image update:
+                    // it avoids the patch buffer and the extra copies. Bevy
+                    // re-uploads the whole texture, which is what this case
+                    // needs anyway.
+                    runtime.last_pixels.clear();
+                    runtime.last_pixels.extend_from_slice(&snapshot.pixels);
+                    if let Some(mut image) = images.get_mut(&runtime.image) {
+                        if actual == Some(expected) {
+                            let data = image.data.get_or_insert_with(Vec::new);
+                            write_pixels(data, &snapshot.pixels, true);
+                            uploaded_bytes = data.len() as u64;
+                        } else {
+                            warn!("cpui: transparent snapshot size changed; waiting for resize");
+                        }
+                    }
+                    patch.serial = 0;
+                    patch.data.clear();
+                } else if actual == Some(expected) {
                     let (x0, y0, x1, y1) = rect;
                     let width = (x1 - x0 + 1) as usize;
                     let height = (y1 - y0 + 1) as usize;
@@ -409,18 +427,19 @@ pub(crate) fn render_cpui<A>(
 
                     // Keep the CPU-side image current without marking it
                     // modified; a full asset update would re-upload everything.
+                    // Copy the already-converted patch rows instead of
+                    // converting every pixel twice.
                     if let Some(image) = images.get_mut_untracked(&runtime.image)
                         && let Some(data) = image.data.as_mut()
                     {
-                        write_pixel_rect(
-                            data,
-                            snapshot.width as usize * 4,
-                            x0 as usize,
-                            y0 as usize,
-                            &snapshot.pixels,
-                            snapshot.width as usize,
-                            rect,
-                        );
+                        let mirror_stride = snapshot.width as usize * 4;
+                        let patch_stride = width * 4;
+                        for (row, y) in (y0..=y1).enumerate() {
+                            let src =
+                                &runtime.patch_data[row * patch_stride..(row + 1) * patch_stride];
+                            let start = y as usize * mirror_stride + x0 as usize * 4;
+                            data[start..start + patch_stride].copy_from_slice(src);
+                        }
                     }
 
                     // Mirror only the changed rows for the next diff.
