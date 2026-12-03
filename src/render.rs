@@ -14,7 +14,7 @@ use bevy::render::renderer::RenderQueue;
 use bevy::render::texture::GpuImage;
 use bevy::window::{CursorIcon, PrimaryWindow};
 
-use crate::config::{CpuiAppearance, CpuiConfig, CpuiPerf, CpuiSurface};
+use crate::config::{CpuiAppearance, CpuiConfig, CpuiDirty, CpuiPerf, CpuiSurface};
 use crate::convert;
 use crate::node::CpuiPanel;
 use crate::runtime::{CpuiApp, CpuiRuntime, CpuiTexture};
@@ -211,6 +211,7 @@ pub(crate) fn render_cpui<A>(
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
     config: Res<CpuiConfig>,
     appearance: Res<CpuiAppearance>,
+    dirty: Res<CpuiDirty>,
     mut perf: ResMut<CpuiPerf>,
     mut patch: ResMut<CpuiPatch>,
     time: Res<Time<Real>>,
@@ -223,6 +224,7 @@ pub(crate) fn render_cpui<A>(
     if appearance.is_changed() {
         appearance.apply(&mut runtime.ctx);
     }
+    let dirty_frame = dirty.take();
     let Ok((window_entity, mut window)) = windows.single_mut() else {
         return;
     };
@@ -342,6 +344,7 @@ pub(crate) fn render_cpui<A>(
             || runtime.input_dirty
             || user.is_changed()
             || appearance.is_changed()
+            || dirty_frame
             || runtime.last_repaint
             || runtime.last_wake.is_some_and(|wake| now >= wake)
             || runtime.ctx.hover_changed();

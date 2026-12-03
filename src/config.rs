@@ -1,3 +1,7 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
@@ -99,6 +103,28 @@ impl Default for CpuiAppearance {
             mode: cpui::Appearance::Dark,
             system_dark: false,
         }
+    }
+}
+
+/// Marks the CPUI surface dirty from any system or thread.
+///
+/// Use this after mutating [`CpuiApp`](crate::CpuiApp) from a Bevy system, or
+/// when a background task calls the `cpui::Waker`. The render system consumes
+/// the flag and forces a frame even when idle skipping is enabled.
+#[derive(Resource, Clone, Default)]
+pub struct CpuiDirty(Arc<AtomicBool>);
+
+impl CpuiDirty {
+    pub fn mark(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take(&self) -> bool {
+        self.0.swap(false, Ordering::AcqRel)
     }
 }
 
