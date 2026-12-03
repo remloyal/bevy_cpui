@@ -336,9 +336,9 @@ pub(crate) fn render_cpui<A>(
             (output, frame_time, true)
         }
     } else {
-        // An idle CPUI frame is a full-window double raster even when nothing
-        // changed. Skip `Context::frame` when CPUI is settled and no host-side
-        // dirty signal is pending.
+        // Skip `Context::frame` when CPUI is settled and no host-side dirty
+        // signal is pending. The transparent path would still run the UI passes
+        // and layout even when upstream skips rasterization.
         let now = runtime.base + time.elapsed();
         let draw = !runtime.idle_skip
             || runtime.input_dirty
@@ -369,10 +369,11 @@ pub(crate) fn render_cpui<A>(
     let start = Instant::now();
     let mut uploaded_bytes = 0u64;
     if runtime.transparent {
-        // The transparent path has no damage rectangles and always redraws.
-        // Compare the snapshot to the previous one, then upload only the
-        // changed bounding box into the existing GPU texture.
-        if output.drawn && !freshly_uploaded {
+        // Upstream reports `damaged == 0` and keeps the previous image when the
+        // paints, theme and size are unchanged; otherwise it redraws the whole
+        // frame. Skip the snapshot scan on unchanged frames, then upload only
+        // the changed bounding box into the existing GPU texture.
+        if output.drawn && output.damaged > 0.0 && !freshly_uploaded {
             let snapshot = runtime.target.snapshot();
             if let Some(rect) = dirty_bounds(&runtime.last_pixels, &snapshot.pixels, snapshot.width)
             {

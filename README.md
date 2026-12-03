@@ -17,8 +17,8 @@ Two surface modes are available:
 
 ![CPUI transparent overlay over a Bevy scene](docs/panel_demo.png)
 
-> Status: prototype. The transparent path uses a small patch on the
-> [cpui fork](#cpui-fork-branch).
+> Status: prototype. Transparent offscreen support needs CPUI after upstream
+> PR #121; `Cargo.toml` pins the merged `dev` commit until 0.1.4 is released.
 
 ## Run
 
@@ -145,14 +145,20 @@ Panel mode:
 
 FullWindow mode:
 
-- `Offscreen::new_transparent` uses CPUI's black/white double rendering to
-  recover **premultiplied** alpha (`Renderer::draw_transparent`).
+- `Offscreen::new_transparent` keeps a transparent `Snapshot`.
+  `Context::frame` routes transparent targets to
+  `Renderer::draw_transparent_into`, which paints the frame on black and white
+  to recover **premultiplied** alpha.
+- When the paints, theme and size are unchanged CPUI keeps the previous image,
+  reports `damaged == 0` and skips rasterization. Changed frames still rasterize
+  the whole frame twice (black + white).
 - The plugin unpremultiplies to straight alpha in BGRA, uploads it, and displays
   a full-window `ImageNode`. Transparent pixels let the 3D scene and Bevy HUD
   show through; the CPUI dialog scrim dims them.
-- There are no damage rectangles in the transparent path, so the snapshot is
-  compared with the previous one; identical idle frames skip the unpremultiply
-  and upload. Dirty frames upload the whole window.
+- The snapshot is compared with the previous one and only the changed bounding
+  box is uploaded (or the whole image for large changes). With
+  `CPUI_IDLE_SKIP=1` the host also stops calling `Context::frame` while CPUI is
+  settled, so idle frames cost nothing on the CPU side.
 
 Shared:
 
@@ -163,37 +169,23 @@ Shared:
   `WinitSettings::continuous()`.
 - Each tab is wrapped in `ui.key(tab, ...)` so it keeps its own scroll offset.
 
-### CPUI fork branch
+### CPUI dependency
 
-The transparent path cannot be built from the published crates alone. It lives
-on the fork: <https://github.com/remloyal/cpui>, branch
-`feat/transparent-offscreen` (head `3957adc`).
-
-- `crates/cpui/src/offscreen.rs` adds `Offscreen::new_transparent`, stores the
-  transparent snapshot, and covers both target kinds with tests.
-- `crates/cpui/src/context.rs` dispatches transparent targets to a transparent
-  draw path that reuses `Renderer::draw_transparent`.
-- `crates/cpui-render/src/renderer.rs` changes `draw_transparent` from
-  `impl Fn` to `impl FnMut`; the UI paint closure mutably borrows the app and
-  context.
-
-The opaque path is unchanged: `Offscreen::new` leaves the new fields inert and
-`Context::frame` keeps calling `draw`. The transparent path deliberately skips
-wallpaper, damage tracking and the `paints`/`painted` swap, reports full damage,
-and paints custom canvas callbacks twice (once on black, once on white).
-
-`bevy_cpui` uses `[patch.crates-io]` with local paths:
+Transparent offscreen targets were merged upstream in
+[DEEIX-AI/cpui PR #121](https://github.com/DEEIX-AI/cpui/pull/121), after the
+0.1.3 release. `Cargo.toml` keeps `cpui = "=0.1.3"` and patches both CPUI
+crates to the merged commit on upstream `dev`:
 
 ```toml
 [patch.crates-io]
-cpui = { path = "../cpui/crates/cpui" }
-cpui-render = { path = "../cpui/crates/cpui-render" }
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "73826464ffe1006d9b026855db96f44ce0a17e11" }
+cpui-render = { git = "https://github.com/DEEIX-AI/cpui", rev = "73826464ffe1006d9b026855db96f44ce0a17e11" }
 ```
 
-For CI or another machine, push the branch and switch those to
-`git = "https://github.com/remloyal/cpui", branch = "feat/transparent-offscreen"`.
-The patch is intentionally small and is a good upstream candidate; CPUI is
-Apache-2.0.
+The rev is a full commit SHA on purpose: `dev` keeps moving. Once CPUI 0.1.4 is
+released on crates.io, delete the patch and bump the dependency; the host API
+used here (`Offscreen::new_transparent`, `Context::frame`, `Snapshot`) is
+unchanged.
 
 ## CPUI vs bevy_egui
 
@@ -201,11 +193,11 @@ Apache-2.0.
 |---|---|---|
 | Rendering | egui tessellates, Bevy draws meshes on the GPU | CPUI rasterizes on the CPU, Bevy uploads a texture |
 | GPU cost | UI vertices every frame | one textured quad |
-| CPU cost | low | panel: ~0.08 ms/frame; overlay: ~6 ms/frame at 1600×1000 |
-| Bandwidth | small vertex buffers | panel: ~2.1 MB/dirty frame; overlay: ~6.1 MB/dirty frame |
-| Idle | UI paint still runs | no upload when unchanged (pixel compare in overlay mode) |
-| Alpha / overlay | transparent | transparent full-window with the local patch |
-| Maturity | mature | CPUI 0.1.2, young API |
+| CPU cost | low | panel: ~0.08 ms/frame; overlay: ~0.1 ms idle, ~6 ms when redrawn at 1600×1000 |
+| Bandwidth | small vertex buffers | panel: ~2.1 MB/dirty frame; overlay: up to ~6.1 MB per full-window redraw |
+| Idle | UI paint still runs | upstream skips raster and the host skips upload when unchanged |
+| Alpha / overlay | transparent | transparent full-window with upstream CPUI |
+| Maturity | mature | CPUI 0.1.3, young API |
 | Widgets | immediate-mode basics | 40+ desktop widgets, CJK/IME-oriented |
 
 CPUI fits tool-style sidebars and desktop overlays over a 3D viewport. The
@@ -235,7 +227,8 @@ transparent path is not a fit for 4K/120 Hz overlays or mobile bandwidth budgets
 - Toast in `FullWindow` mode has not been verified; the CPUI host previously
   ran it in panel mode. The transparent path should support it, but it needs a
   dedicated test.
-- The transparent patch is local, not upstream.
+- The transparent path depends on the pinned upstream commit until CPUI 0.1.4
+  is released.
 
 ## Measurements
 
@@ -245,15 +238,16 @@ full-window mode uses a 1280×800 logical surface (1600×1000 physical).
 
 | Metric | Panel | FullWindow |
 |---|---|---|
-| CPUI frame, idle | ~0.077 ms | ~6 ms (double raster; varies with pass count) |
-| CPUI frame, interacting | ~0.08 ms | ~6.1–6.6 ms |
-| Copy/unpremultiply per dirty frame | ~0.36 ms | ~2.3–2.6 ms (a=0/255 fast path) |
-| Texture upload, idle | 0 B | 0 B (snapshot compare) |
-| Texture upload, dirty | ~2.1 MB | ~6.1 MB |
-| Damaged area reported | actual area | full frame |
+| CPUI frame, idle | ~0.08 ms | ~0.06–0.09 ms (unchanged frame skips raster) |
+| CPUI frame, interacting | ~0.08 ms | ~5.8–6.1 ms per changed frame |
+| Copy/unpremultiply per dirty frame | ~0.36 ms | ~0.7 ms small patch; ~7–10 ms full-window |
+| Texture upload, idle | 0 B | 0 B (zero damaged, host skips the diff) |
+| Texture upload, dirty | ~2.1 MB | up to ~6.1 MB; small patches while hovering |
+| Damaged area reported | actual area | full frame when changed, 0 when unchanged |
 
-The transparent path still rasterizes twice on every Bevy frame, even when the
-snapshot is unchanged; cap the CPUI update rate or lower `scale_override` for
+The transparent path only rasterizes when something changed; unchanged frames
+keep the previous image and report zero damage. Changed frames still rasterize
+twice (black + white), so cap the CPUI update rate or lower `scale_override` for
 production. A 4K full-window overlay is not practical with this CPU path.
 
 Other numbers: first release build ~10 min (Bevy), incremental ~20 s, release
@@ -264,8 +258,8 @@ example ~87 MB. `winit` is not duplicated; `accesskit` is duplicated
 
 MIT for this crate. See [LICENSE](LICENSE).
 
-The CPUI fork (including the transparent patch) is Apache-2.0. See the
-[CPUI repository](https://github.com/DEEIX-AI/cpui).
+The CPUI dependency (including the transparent offscreen support) is
+Apache-2.0. See the [CPUI repository](https://github.com/DEEIX-AI/cpui).
 
 ## Notes on Bevy 0.20
 

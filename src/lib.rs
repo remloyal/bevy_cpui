@@ -11,8 +11,8 @@
 //! - [`CpuiSurface::Panel`] renders an opaque sidebar ([`Offscreen::new`]).
 //! - [`CpuiSurface::FullWindow`] renders a transparent full-window overlay
 //!   ([`Offscreen::new_transparent`]); the scene shows through empty pixels and
-//!   Bevy picking passes through them. This requires the cpui fork branch
-//!   `feat/transparent-offscreen`.
+//!   Bevy picking passes through them. This requires `cpui` after upstream
+//!   PR #121 (pinned to the merged `dev` commit until 0.1.4).
 //!
 //! ```no_run
 //! use bevy::prelude::*;
