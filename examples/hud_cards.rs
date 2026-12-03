@@ -12,7 +12,9 @@
 //! ```
 
 use bevy::prelude::*;
+use bevy::ui::{ComputedNode, UiGlobalTransform};
 use bevy::ui_widgets::{Activate, Button};
+use bevy::window::{MonitorSelection, WindowMode};
 use bevy::winit::WinitSettings;
 use bevy_cpui::{CpuiApp, CpuiAppearance, CpuiConfig, CpuiPlugin, CpuiSurface, cpui};
 
@@ -22,11 +24,16 @@ struct BevyClicks(u32);
 #[derive(Component)]
 struct HudText;
 
+#[derive(Component)]
+struct ContentFrame;
+
 struct Hud {
     dark: bool,
     search: String,
     note: String,
     card_clicks: u32,
+    /// Screen-space rect of the Bevy content frame, in logical pixels.
+    content: Rect,
 }
 
 impl Default for Hud {
@@ -36,16 +43,20 @@ impl Default for Hud {
             search: String::new(),
             note: String::new(),
             card_clicks: 0,
+            content: Rect::from_corners(Vec2::new(120.0, 80.0), Vec2::new(1160.0, 740.0)),
         }
     }
 }
 
 impl cpui::App for Hud {
     fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
-        let (window_width, _) = ui.window_size();
+        let content = self.content;
+        let left = content.min.x;
+        let top = content.min.y;
+        let search_width = (content.width() - 400.0).clamp(260.0, 520.0);
 
         // Avatar: a painted circle, so it blocks picking.
-        ui.overlay(cpui::Place::At(16.0, 16.0))
+        ui.overlay(cpui::Place::At(left + 16.0, top + 16.0))
             .w(56.0)
             .h(56.0)
             .children(|ui| {
@@ -53,8 +64,8 @@ impl cpui::App for Hud {
             });
 
         // Top search card.
-        ui.overlay(cpui::Place::At(88.0, 16.0))
-            .w(520.0)
+        ui.overlay(cpui::Place::At(left + 88.0, top + 16.0))
+            .w(search_width)
             .p(6.0)
             .bg_surface()
             .rounded(10.0)
@@ -63,7 +74,7 @@ impl cpui::App for Hud {
             });
 
         // Left card.
-        ui.overlay(cpui::Place::At(16.0, 88.0))
+        ui.overlay(cpui::Place::At(left + 16.0, top + 88.0))
             .w(240.0)
             .children(|ui| {
                 ui.card().children(|ui| {
@@ -79,7 +90,7 @@ impl cpui::App for Hud {
             });
 
         // Right card.
-        ui.overlay(cpui::Place::At(window_width - 300.0, 16.0))
+        ui.overlay(cpui::Place::At(content.max.x - 300.0, top + 16.0))
             .w(284.0)
             .children(|ui| {
                 ui.card().children(|ui| {
@@ -92,12 +103,30 @@ impl cpui::App for Hud {
 }
 
 fn main() {
+    let width = std::env::var("CPUI_WIDTH")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(1280);
+    let height = std::env::var("CPUI_HEIGHT")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(800);
+    let fullscreen = std::env::var("CPUI_FULLSCREEN").is_ok_and(|value| value == "1");
+    let scale = std::env::var("CPUI_SCALE")
+        .ok()
+        .and_then(|value| value.parse::<f32>().ok());
+
     App::new()
         .insert_resource(WinitSettings::continuous())
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "bevy_cpui - HUD cards".into(),
-                resolution: (1280u32, 800u32).into(),
+                resolution: (width, height).into(),
+                mode: if fullscreen {
+                    WindowMode::BorderlessFullscreen(MonitorSelection::Primary)
+                } else {
+                    WindowMode::Windowed
+                },
                 ..default()
             }),
             ..default()
@@ -106,6 +135,7 @@ fn main() {
             Hud::default(),
             CpuiConfig {
                 surface: CpuiSurface::FullWindow,
+                scale_override: scale,
                 // Hovering a card should not steal application shortcuts;
                 // text fields still get keyboard input through text focus.
                 keyboard_over_pointer: false,
@@ -114,7 +144,7 @@ fn main() {
         ))
         .init_resource::<BevyClicks>()
         .add_systems(Startup, setup_scene)
-        .add_systems(Update, (sync_hud, sync_appearance))
+        .add_systems(Update, (sync_hud, sync_appearance, track_content))
         .run();
 }
 
@@ -151,6 +181,7 @@ fn setup_scene(
     // Border-only Bevy content area. The middle stays transparent for the 3D
     // scene; CPUI cards float above it.
     commands.spawn((
+        ContentFrame,
         Node {
             position_type: PositionType::Absolute,
             left: px(120.0),
@@ -227,5 +258,21 @@ fn sync_appearance(ui: Res<CpuiApp<Hud>>, mut appearance: ResMut<CpuiAppearance>
     };
     if appearance.mode != mode {
         appearance.mode = mode;
+    }
+}
+
+fn track_content(
+    frame: Query<(&ComputedNode, &UiGlobalTransform), With<ContentFrame>>,
+    mut hud: ResMut<CpuiApp<Hud>>,
+) {
+    let Ok((node, transform)) = frame.single() else {
+        return;
+    };
+    let inverse = node.inverse_scale_factor;
+    let size = node.size() * inverse;
+    let center = transform.translation * inverse;
+    let rect = Rect::from_center_size(center, size);
+    if hud.0.content != rect {
+        hud.0.content = rect;
     }
 }
