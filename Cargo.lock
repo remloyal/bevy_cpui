@@ -2576,6 +2576,7 @@ dependencies = [
 [[package]]
 name = "cpui"
 version = "0.1.2"
+source = "git+https://github.com/remloyal/cpui?branch=feat%2Ftransparent-offscreen#3957adc706ae8a1cfcb25848456c390aba42b9e7"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_winit 0.34.2",
@@ -2599,10 +2600,12 @@ dependencies = [
 [[package]]
 name = "cpui-icons"
 version = "0.1.2"
+source = "git+https://github.com/remloyal/cpui?branch=feat%2Ftransparent-offscreen#3957adc706ae8a1cfcb25848456c390aba42b9e7"
 
 [[package]]
 name = "cpui-render"
 version = "0.1.2"
+source = "git+https://github.com/remloyal/cpui?branch=feat%2Ftransparent-offscreen#3957adc706ae8a1cfcb25848456c390aba42b9e7"
 dependencies = [
  "fontconfig",
  "libc",
