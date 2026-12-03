@@ -4,12 +4,16 @@ use bevy::asset::Assets;
 use bevy::input::InputSystems;
 use bevy::picking::PickingSystems;
 use bevy::prelude::*;
+use bevy::render::Render;
+use bevy::render::RenderApp;
+use bevy::render::RenderSystems;
+use bevy::render::extract_resource::ExtractResourcePlugin;
 use bevy::window::PrimaryWindow;
 
 use crate::config::{CpuiConfig, CpuiInputState, CpuiPerf, CpuiSurface};
 use crate::input::{forward_input, hit_test_overlay};
 use crate::node::panel_bundle;
-use crate::render::{image_from_snapshot, render_cpui};
+use crate::render::{CpuiPatch, flush_cpui_patch, image_from_snapshot, render_cpui};
 use crate::runtime::{CpuiApp, CpuiRuntime, CpuiTexture};
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,6 +59,11 @@ impl<A: cpui::App + Send + Sync + 'static> Plugin for CpuiPlugin<A> {
         app.insert_resource(inner.config);
         app.init_resource::<CpuiPerf>();
         app.init_resource::<CpuiInputState>();
+        app.init_resource::<CpuiPatch>();
+        app.add_plugins(ExtractResourcePlugin::<CpuiPatch>::default());
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app.add_systems(Render, flush_cpui_patch.in_set(RenderSystems::Queue));
+        }
 
         app.add_systems(Startup, setup_cpui::<A>);
         app.add_systems(
@@ -171,6 +180,9 @@ where
         output.ime,
         transparent,
         last_pixels,
+        output.repaint,
+        output.wake,
+        std::env::var("CPUI_IDLE_SKIP").is_ok_and(|value| value == "1"),
     ));
     world.resource_mut::<CpuiPerf>().log_perf = log_perf;
     world.resource_mut::<CpuiPerf>().dirty_stats =

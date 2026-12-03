@@ -4,13 +4,79 @@ use bevy::app::AppExit;
 use bevy::asset::RenderAssetUsages;
 use bevy::image::ImageSampler;
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::render::RenderApp;
+use bevy::render::extract_resource::ExtractResource;
+use bevy::render::render_asset::RenderAssets;
+use bevy::render::render_resource::{
+    Extent3d, Origin3d, TexelCopyBufferLayout, TextureDimension, TextureFormat,
+};
+use bevy::render::renderer::RenderQueue;
+use bevy::render::texture::GpuImage;
 use bevy::window::{CursorIcon, PrimaryWindow};
 
 use crate::config::{CpuiConfig, CpuiPerf, CpuiSurface};
 use crate::convert;
 use crate::node::CpuiPanel;
 use crate::runtime::{CpuiApp, CpuiRuntime, CpuiTexture};
+
+/// One dirty rectangle of the CPUI image, handed to the render world so it can
+/// update the texture in place.
+#[derive(Resource, Clone, ExtractResource)]
+#[extract_app(RenderApp)]
+pub(crate) struct CpuiPatch {
+    pub image: Handle<Image>,
+    pub origin: UVec2,
+    pub size: UVec2,
+    pub data: Vec<u8>,
+    pub serial: u64,
+}
+
+impl Default for CpuiPatch {
+    fn default() -> Self {
+        Self {
+            image: Handle::default(),
+            origin: UVec2::ZERO,
+            size: UVec2::ZERO,
+            data: Vec::new(),
+            serial: 0,
+        }
+    }
+}
+
+/// Writes the extracted dirty rectangle into the existing GPU texture.
+pub(crate) fn flush_cpui_patch(
+    patch: Res<CpuiPatch>,
+    gpu_images: Res<RenderAssets<GpuImage>>,
+    queue: Res<RenderQueue>,
+) {
+    if patch.serial == 0 || patch.size == UVec2::ZERO {
+        return;
+    }
+    let Some(gpu) = gpu_images.get(patch.image.id()) else {
+        return;
+    };
+
+    let mut destination = gpu.texture.as_image_copy();
+    destination.origin = Origin3d {
+        x: patch.origin.x,
+        y: patch.origin.y,
+        z: 0,
+    };
+    queue.write_texture(
+        destination,
+        &patch.data,
+        TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(patch.size.x * 4),
+            rows_per_image: Some(patch.size.y),
+        },
+        Extent3d {
+            width: patch.size.x,
+            height: patch.size.y,
+            depth_or_array_layers: 1,
+        },
+    );
+}
 
 /// Turns a CPUI snapshot into a Bevy image.
 ///
@@ -70,6 +136,44 @@ fn unpremultiply(channel: u32, alpha: u32) -> u32 {
     ((channel * 255 + alpha / 2) / alpha).min(255)
 }
 
+/// Converts one premultiplied `0xAARRGGBB` pixel to straight-alpha BGRA.
+fn straight_bgra(pixel: u32) -> [u8; 4] {
+    let a = (pixel >> 24) & 0xff;
+    let r = (pixel >> 16) & 0xff;
+    let g = (pixel >> 8) & 0xff;
+    let b = pixel & 0xff;
+    let (r, g, b) = match a {
+        0 => (0, 0, 0),
+        255 => (r, g, b),
+        _ => (
+            unpremultiply(r, a),
+            unpremultiply(g, a),
+            unpremultiply(b, a),
+        ),
+    };
+    [b as u8, g as u8, r as u8, a as u8]
+}
+
+/// Writes a snapshot rectangle into a BGRA buffer at `(dst_x, dst_y)`.
+fn write_pixel_rect(
+    data: &mut [u8],
+    stride: usize,
+    dst_x: usize,
+    dst_y: usize,
+    pixels: &[u32],
+    src_width: usize,
+    rect: (u32, u32, u32, u32),
+) {
+    let (x0, y0, x1, y1) = rect;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let i = (dst_y + (y - y0) as usize) * stride + (dst_x + (x - x0) as usize) * 4;
+            data[i..i + 4]
+                .copy_from_slice(&straight_bgra(pixels[y as usize * src_width + x as usize]));
+        }
+    }
+}
+
 /// Bounding box of differing pixels, in physical pixels, inclusive.
 fn dirty_bounds(prev: &[u32], next: &[u32], width: u32) -> Option<(u32, u32, u32, u32)> {
     let w = width as usize;
@@ -105,6 +209,7 @@ pub(crate) fn render_cpui<A>(
     mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
     config: Res<CpuiConfig>,
     mut perf: ResMut<CpuiPerf>,
+    mut patch: ResMut<CpuiPatch>,
     time: Res<Time<Real>>,
 ) where
     A: cpui::App + Send + Sync + 'static,
@@ -142,7 +247,9 @@ pub(crate) fn render_cpui<A>(
             };
             runtime.ctx.input.time = Some(runtime.base + time.elapsed());
             let start = Instant::now();
-            let output = runtime.ctx.frame(&mut target, &mut user.0);
+            let output = runtime
+                .ctx
+                .frame(&mut target, &mut user.bypass_change_detection().0);
             let frame_time = start.elapsed();
 
             let snapshot = target.snapshot();
@@ -162,6 +269,8 @@ pub(crate) fn render_cpui<A>(
             runtime.scale = scale;
             runtime.transparent = true;
             runtime.last_pixels = last_pixels;
+            patch.serial = 0;
+            patch.data.clear();
             commands.insert_resource(CpuiTexture(handle));
 
             (output, frame_time, true)
@@ -188,10 +297,14 @@ pub(crate) fn render_cpui<A>(
             };
             runtime.ctx.set_theme(contrast);
             target.invalidate();
-            let _ = runtime.ctx.frame(&mut target, &mut user.0);
+            let _ = runtime
+                .ctx
+                .frame(&mut target, &mut user.bypass_change_detection().0);
             runtime.ctx.set_theme(real_theme);
             target.invalidate();
-            let output = runtime.ctx.frame(&mut target, &mut user.0);
+            let output = runtime
+                .ctx
+                .frame(&mut target, &mut user.bypass_change_detection().0);
             let frame_time = start.elapsed();
 
             let handle = images.add(image_from_snapshot(target.snapshot(), false));
@@ -208,51 +321,126 @@ pub(crate) fn render_cpui<A>(
             runtime.scale = scale;
             runtime.transparent = false;
             runtime.last_pixels.clear();
+            patch.serial = 0;
+            patch.data.clear();
             commands.insert_resource(CpuiTexture(handle));
 
             (output, frame_time, true)
         }
     } else {
-        runtime.ctx.input.time = Some(runtime.base + time.elapsed());
+        // An idle CPUI frame is a full-window double raster even when nothing
+        // changed. Skip `Context::frame` when CPUI is settled and no host-side
+        // dirty signal is pending.
+        let now = runtime.base + time.elapsed();
+        let draw = !runtime.idle_skip
+            || runtime.input_dirty
+            || user.is_changed()
+            || runtime.last_repaint
+            || runtime.last_wake.is_some_and(|wake| now >= wake)
+            || runtime.ctx.hover_changed();
+        if !draw {
+            runtime.input_dirty = false;
+            perf.record_skip();
+            return;
+        }
+
+        runtime.ctx.input.time = Some(now);
         let start = Instant::now();
-        let output = runtime.ctx.frame(&mut runtime.target, &mut user.0);
+        let output = runtime
+            .ctx
+            .frame(&mut runtime.target, &mut user.bypass_change_detection().0);
         (output, start.elapsed(), false)
     };
+
+    runtime.last_repaint = output.repaint;
+    runtime.last_wake = output.wake;
+    runtime.input_dirty = false;
 
     let start = Instant::now();
     let mut uploaded_bytes = 0u64;
     if runtime.transparent {
         // The transparent path has no damage rectangles and always redraws.
-        // Compare the snapshot to the previous one so idle frames skip the
-        // unpremultiply and texture upload.
+        // Compare the snapshot to the previous one, then upload only the
+        // changed bounding box into the existing GPU texture.
         if output.drawn && !freshly_uploaded {
             let snapshot = runtime.target.snapshot();
             if snapshot.pixels != runtime.last_pixels {
-                if perf.dirty_stats
-                    && let Some((x0, y0, x1, y1)) =
-                        dirty_bounds(&runtime.last_pixels, &snapshot.pixels, snapshot.width)
-                {
-                    let bbox_area = u64::from(x1 - x0 + 1) * u64::from(y1 - y0 + 1);
+                let full = (
+                    0,
+                    0,
+                    snapshot.width.saturating_sub(1),
+                    snapshot.height.saturating_sub(1),
+                );
+                let rect = dirty_bounds(&runtime.last_pixels, &snapshot.pixels, snapshot.width)
+                    .unwrap_or(full);
+                if perf.dirty_stats {
+                    let bbox_area = u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1);
                     let full_area = u64::from(snapshot.width) * u64::from(snapshot.height);
                     perf.record_dirty_bbox(bbox_area, full_area);
                 }
 
-                runtime.last_pixels.clear();
-                runtime.last_pixels.extend_from_slice(&snapshot.pixels);
-
-                if let Some(mut image) = images.get_mut(&runtime.image) {
-                    let expected = (snapshot.width, snapshot.height);
-                    let actual = (
+                let expected = (snapshot.width, snapshot.height);
+                let actual = images.get(&runtime.image).map(|image| {
+                    (
                         image.texture_descriptor.size.width,
                         image.texture_descriptor.size.height,
+                    )
+                });
+                if actual == Some(expected) {
+                    let (x0, y0, x1, y1) = rect;
+                    let width = (x1 - x0 + 1) as usize;
+                    let height = (y1 - y0 + 1) as usize;
+
+                    runtime.patch_data.clear();
+                    runtime.patch_data.reserve(width * height * 4);
+                    // The patch buffer is tightly packed; `write_texture`
+                    // accepts unaligned rows.
+                    runtime.patch_data.resize(width * height * 4, 0);
+                    write_pixel_rect(
+                        &mut runtime.patch_data,
+                        width * 4,
+                        0,
+                        0,
+                        &snapshot.pixels,
+                        snapshot.width as usize,
+                        rect,
                     );
-                    if expected == actual {
-                        let data = image.data.get_or_insert_with(Vec::new);
-                        write_pixels(data, &snapshot.pixels, true);
-                        uploaded_bytes = data.len() as u64;
-                    } else {
-                        warn!("cpui: transparent snapshot size changed; waiting for resize");
+                    uploaded_bytes = runtime.patch_data.len() as u64;
+
+                    // Keep the CPU-side image current without marking it
+                    // modified; a full asset update would re-upload everything.
+                    if let Some(image) = images.get_mut_untracked(&runtime.image)
+                        && let Some(data) = image.data.as_mut()
+                    {
+                        write_pixel_rect(
+                            data,
+                            snapshot.width as usize * 4,
+                            x0 as usize,
+                            y0 as usize,
+                            &snapshot.pixels,
+                            snapshot.width as usize,
+                            rect,
+                        );
                     }
+
+                    // Mirror only the changed rows for the next diff.
+                    let stride = snapshot.width as usize;
+                    for y in y0..=y1 {
+                        let src = &snapshot.pixels
+                            [y as usize * stride + x0 as usize..=y as usize * stride + x1 as usize];
+                        let dst = &mut runtime.last_pixels
+                            [y as usize * stride + x0 as usize..=y as usize * stride + x1 as usize];
+                        dst.copy_from_slice(src);
+                    }
+
+                    patch.image = runtime.image.clone();
+                    patch.origin = UVec2::new(x0, y0);
+                    patch.size = UVec2::new(x1 - x0 + 1, y1 - y0 + 1);
+                    patch.data.clear();
+                    patch.data.extend_from_slice(&runtime.patch_data);
+                    patch.serial = patch.serial.wrapping_add(1).max(1);
+                } else {
+                    warn!("cpui: transparent snapshot size changed; waiting for resize");
                 }
             }
         }

@@ -72,9 +72,26 @@ pub struct CpuiPerf {
     pub(crate) dirty_bbox_area: u64,
     pub(crate) dirty_bbox_max: u64,
     pub(crate) dirty_full_area: u64,
+    pub(crate) skipped_frames: u32,
+    pub(crate) last_skip_log: Option<Instant>,
 }
 
 impl CpuiPerf {
+    /// Records a frame where CPUI was settled and `Context::frame` was skipped.
+    pub(crate) fn record_skip(&mut self) {
+        self.skipped_frames += 1;
+        let now = Instant::now();
+        let last = *self.last_skip_log.get_or_insert(now);
+        if !self.log_perf || now.duration_since(last) < Duration::from_secs(2) {
+            return;
+        }
+        info!(
+            "cpui: skipped {} idle frames (no frame rasterized)",
+            self.skipped_frames
+        );
+        self.skipped_frames = 0;
+        self.last_skip_log = Some(now);
+    }
     pub(crate) fn record_dirty_bbox(&mut self, bbox_area: u64, full_area: u64) {
         self.dirty_frames += 1;
         self.dirty_bbox_area += bbox_area;

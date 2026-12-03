@@ -29,8 +29,22 @@ pub struct CpuiRuntime {
     pub(crate) transparent: bool,
     /// Whether the pointer was over a painted CPUI pixel last frame.
     pub(crate) pointer_over_ui: bool,
+    /// Whether the pointer was over painted UI before this frame's hit test.
+    pub(crate) last_pointer_over_ui: bool,
+    /// Whether the previous frame asked for another frame immediately.
+    pub(crate) last_repaint: bool,
+    /// Timed redraw requested by the previous frame.
+    pub(crate) last_wake: Option<Instant>,
+    /// Whether any CPUI-relevant input changed this frame.
+    pub(crate) input_dirty: bool,
+    /// Last pointer position written to CPUI.
+    pub(crate) last_pointer: Option<(f32, f32)>,
+    /// Skip `Context::frame` when CPUI is settled and nothing changed.
+    pub(crate) idle_skip: bool,
     /// Last transparent snapshot, used to skip idle uploads.
     pub(crate) last_pixels: Vec<u32>,
+    /// Reusable BGRA buffer for one dirty rectangle.
+    pub(crate) patch_data: Vec<u8>,
     /// Whether the primary button was held last frame (for releases outside the panel).
     pub(crate) primary_down: bool,
     /// A release that arrived in the same frame as its press, deferred by one frame.
@@ -52,6 +66,9 @@ impl CpuiRuntime {
         text_focus: bool,
         transparent: bool,
         last_pixels: Vec<u32>,
+        last_repaint: bool,
+        last_wake: Option<Instant>,
+        idle_skip: bool,
     ) -> Self {
         Self {
             ctx,
@@ -62,7 +79,14 @@ impl CpuiRuntime {
             base,
             transparent,
             pointer_over_ui: false,
+            last_pointer_over_ui: false,
+            last_repaint,
+            last_wake,
+            input_dirty: false,
+            last_pointer: None,
+            idle_skip,
             last_pixels,
+            patch_data: Vec::new(),
             primary_down: false,
             pending_release: false,
             text_focus,

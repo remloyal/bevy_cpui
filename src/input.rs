@@ -41,6 +41,7 @@ pub(crate) fn hit_test_overlay(
         })
     };
 
+    runtime.last_pointer_over_ui = runtime.pointer_over_ui;
     runtime.pointer_over_ui = pointer_over_ui;
     input_state.pointer_over_ui = pointer_over_ui;
     input_state.text_focus = runtime.text_focus;
@@ -204,6 +205,27 @@ pub(crate) fn forward_input(
             input.keys.push(cpui::Key::Cut);
         }
     }
+
+    // CPUI can skip a frame when none of its inputs changed and it is settled.
+    let events = input.pressed
+        || input.released
+        || input.cancel
+        || input.secondary
+        || input.scroll != 0.0
+        || input.scroll_x != 0.0
+        || !input.keys.is_empty()
+        || !input.text.is_empty()
+        || !input.shortcuts.is_empty()
+        || !input.dropped.is_empty()
+        || input.file_dialog.is_some();
+    let pointer_moved = input.pointer != runtime.last_pointer;
+    let pointer_relevant = pointer_moved
+        && (runtime.pointer_over_ui
+            || runtime.last_pointer_over_ui
+            || input.down
+            || runtime.primary_down);
+    runtime.input_dirty = events || pointer_relevant || runtime.pending_release;
+    runtime.last_pointer = input.pointer;
 
     runtime.ctx.input = input;
 }

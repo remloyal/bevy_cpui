@@ -18,6 +18,7 @@
 
 use bevy::prelude::*;
 use bevy::ui_widgets::{Activate, Button};
+use bevy::window::{MonitorSelection, WindowMode};
 use bevy::winit::WinitSettings;
 use bevy_cpui::{CpuiApp, CpuiConfig, CpuiPlugin, CpuiSurface};
 
@@ -410,6 +411,15 @@ fn main() {
     } else {
         CpuiSurface::FullWindow
     };
+    let width = std::env::var("CPUI_WIDTH")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(1280);
+    let height = std::env::var("CPUI_HEIGHT")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(800);
+    let fullscreen = std::env::var("CPUI_FULLSCREEN").is_ok_and(|value| value == "1");
 
     App::new()
         // Keep animating and processing clicks even while the window is not
@@ -418,7 +428,12 @@ fn main() {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "bevy_cpui - CPUI components inside Bevy".into(),
-                resolution: (1280u32, 800u32).into(),
+                resolution: (width, height).into(),
+                mode: if fullscreen {
+                    WindowMode::BorderlessFullscreen(MonitorSelection::Primary)
+                } else {
+                    WindowMode::Windowed
+                },
                 ..default()
             }),
             ..default()
