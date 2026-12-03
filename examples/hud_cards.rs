@@ -12,11 +12,11 @@
 //! ```
 
 use bevy::prelude::*;
-use bevy::ui::{ComputedNode, UiGlobalTransform};
+use bevy::ui::{ComputedNode, UiGlobalTransform, UiSystems};
 use bevy::ui_widgets::{Activate, Button};
 use bevy::window::{MonitorSelection, WindowMode};
 use bevy::winit::WinitSettings;
-use bevy_cpui::{CpuiApp, CpuiAppearance, CpuiConfig, CpuiPlugin, CpuiSurface, cpui};
+use bevy_cpui::{CpuiApp, CpuiAppearance, CpuiConfig, CpuiPlugin, CpuiSurface, CpuiSystems, cpui};
 
 #[derive(Resource, Default)]
 struct BevyClicks(u32);
@@ -144,7 +144,13 @@ fn main() {
         ))
         .init_resource::<BevyClicks>()
         .add_systems(Startup, setup_scene)
-        .add_systems(Update, (sync_hud, sync_appearance, track_content))
+        .add_systems(Update, (sync_hud, sync_appearance))
+        .add_systems(
+            PostUpdate,
+            track_content
+                .after(UiSystems::Layout)
+                .before(CpuiSystems::Render),
+        )
         .run();
 }
 
@@ -242,11 +248,14 @@ fn sync_hud(
     clicks: Res<BevyClicks>,
     mut texts: Query<&mut Text, With<HudText>>,
 ) {
+    let value = format!(
+        "Bevy clicks: {}  |  Card clicks: {}",
+        clicks.0, ui.0.card_clicks
+    );
     for mut text in &mut texts {
-        text.0 = format!(
-            "Bevy clicks: {}  |  Card clicks: {}",
-            clicks.0, ui.0.card_clicks
-        );
+        if text.0 != value {
+            text.0 = value.clone();
+        }
     }
 }
 

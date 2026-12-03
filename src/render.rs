@@ -48,8 +48,9 @@ pub(crate) fn flush_cpui_patch(
     patch: Res<CpuiPatch>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     queue: Res<RenderQueue>,
+    mut last_serial: Local<u64>,
 ) {
-    if patch.serial == 0 || patch.size == UVec2::ZERO {
+    if patch.serial == 0 || patch.size == UVec2::ZERO || patch.serial == *last_serial {
         return;
     }
     let Some(gpu) = gpu_images.get(patch.image.id()) else {
@@ -76,6 +77,7 @@ pub(crate) fn flush_cpui_patch(
             depth_or_array_layers: 1,
         },
     );
+    *last_serial = patch.serial;
 }
 
 /// Turns a CPUI snapshot into a Bevy image.
@@ -273,7 +275,7 @@ pub(crate) fn render_cpui<A>(
             runtime.scale = scale;
             runtime.transparent = true;
             runtime.last_pixels = last_pixels;
-            patch.serial = 0;
+            patch.size = UVec2::ZERO;
             patch.data.clear();
             commands.insert_resource(CpuiTexture(handle));
 
@@ -325,7 +327,7 @@ pub(crate) fn render_cpui<A>(
             runtime.scale = scale;
             runtime.transparent = false;
             runtime.last_pixels.clear();
-            patch.serial = 0;
+            patch.size = UVec2::ZERO;
             patch.data.clear();
             commands.insert_resource(CpuiTexture(handle));
 
@@ -369,15 +371,8 @@ pub(crate) fn render_cpui<A>(
         // changed bounding box into the existing GPU texture.
         if output.drawn && !freshly_uploaded {
             let snapshot = runtime.target.snapshot();
-            if snapshot.pixels != runtime.last_pixels {
-                let full = (
-                    0,
-                    0,
-                    snapshot.width.saturating_sub(1),
-                    snapshot.height.saturating_sub(1),
-                );
-                let rect = dirty_bounds(&runtime.last_pixels, &snapshot.pixels, snapshot.width)
-                    .unwrap_or(full);
+            if let Some(rect) = dirty_bounds(&runtime.last_pixels, &snapshot.pixels, snapshot.width)
+            {
                 let bbox_area = u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1);
                 let full_area = u64::from(snapshot.width) * u64::from(snapshot.height);
                 if perf.dirty_stats {
