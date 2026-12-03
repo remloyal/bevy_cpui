@@ -66,9 +66,22 @@ pub struct CpuiPerf {
     pub(crate) uploaded_bytes: u64,
     pub(crate) damaged_area: f64,
     pub(crate) last_log: Option<Instant>,
+    // Experiment: dirty bounding-box statistics from the host-side diff.
+    pub(crate) dirty_stats: bool,
+    pub(crate) dirty_frames: u32,
+    pub(crate) dirty_bbox_area: u64,
+    pub(crate) dirty_bbox_max: u64,
+    pub(crate) dirty_full_area: u64,
 }
 
 impl CpuiPerf {
+    pub(crate) fn record_dirty_bbox(&mut self, bbox_area: u64, full_area: u64) {
+        self.dirty_frames += 1;
+        self.dirty_bbox_area += bbox_area;
+        self.dirty_bbox_max = self.dirty_bbox_max.max(bbox_area);
+        self.dirty_full_area = full_area;
+    }
+
     pub(crate) fn record(
         &mut self,
         uploaded: bool,
@@ -110,6 +123,20 @@ impl CpuiPerf {
             self.damaged_area / n,
         );
 
+        if self.dirty_stats && self.dirty_frames > 0 {
+            let dirty = f64::from(self.dirty_frames);
+            let avg = self.dirty_bbox_area as f64 / dirty;
+            let full = self.dirty_full_area.max(1) as f64;
+            info!(
+                "cpui dirty bbox: avg {avg:.0} px² ({:.1}% of full, {:.2} MB), max {} px² ({:.2} MB), {} dirty frames",
+                avg / full * 100.0,
+                avg * 4.0 / (1024.0 * 1024.0),
+                self.dirty_bbox_max,
+                self.dirty_bbox_max as f64 * 4.0 / (1024.0 * 1024.0),
+                self.dirty_frames,
+            );
+        }
+
         self.frames = 0;
         self.uploaded_frames = 0;
         self.frame_time = Duration::ZERO;
@@ -117,6 +144,10 @@ impl CpuiPerf {
         self.copy_time_uploaded = Duration::ZERO;
         self.uploaded_bytes = 0;
         self.damaged_area = 0.0;
+        self.dirty_frames = 0;
+        self.dirty_bbox_area = 0;
+        self.dirty_bbox_max = 0;
+        self.dirty_full_area = 0;
         self.last_log = Some(now);
     }
 }

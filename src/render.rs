@@ -70,6 +70,32 @@ fn unpremultiply(channel: u32, alpha: u32) -> u32 {
     ((channel * 255 + alpha / 2) / alpha).min(255)
 }
 
+/// Bounding box of differing pixels, in physical pixels, inclusive.
+fn dirty_bounds(prev: &[u32], next: &[u32], width: u32) -> Option<(u32, u32, u32, u32)> {
+    let w = width as usize;
+    if w == 0 || prev.len() != next.len() || prev.len() % w != 0 {
+        return None;
+    }
+
+    let mut top = None;
+    let mut bottom = 0;
+    let mut left = w;
+    let mut right = 0;
+    for (y, (a, b)) in prev.chunks_exact(w).zip(next.chunks_exact(w)).enumerate() {
+        if a == b {
+            continue;
+        }
+        let start = a.iter().zip(b).position(|(x, y)| x != y)?;
+        let end = a.iter().zip(b).rposition(|(x, y)| x != y)?;
+        left = left.min(start);
+        right = right.max(end);
+        top.get_or_insert(y);
+        bottom = y;
+    }
+
+    top.map(|y0| (left as u32, y0 as u32, right as u32, bottom as u32))
+}
+
 pub(crate) fn render_cpui<A>(
     mut commands: Commands,
     mut runtime: Option<NonSendMut<CpuiRuntime>>,
@@ -202,6 +228,15 @@ pub(crate) fn render_cpui<A>(
         if output.drawn && !freshly_uploaded {
             let snapshot = runtime.target.snapshot();
             if snapshot.pixels != runtime.last_pixels {
+                if perf.dirty_stats
+                    && let Some((x0, y0, x1, y1)) =
+                        dirty_bounds(&runtime.last_pixels, &snapshot.pixels, snapshot.width)
+                {
+                    let bbox_area = u64::from(x1 - x0 + 1) * u64::from(y1 - y0 + 1);
+                    let full_area = u64::from(snapshot.width) * u64::from(snapshot.height);
+                    perf.record_dirty_bbox(bbox_area, full_area);
+                }
+
                 runtime.last_pixels.clear();
                 runtime.last_pixels.extend_from_slice(&snapshot.pixels);
 

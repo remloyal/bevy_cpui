@@ -173,4 +173,6 @@ where
         last_pixels,
     ));
     world.resource_mut::<CpuiPerf>().log_perf = log_perf;
+    world.resource_mut::<CpuiPerf>().dirty_stats =
+        std::env::var("CPUI_DIRTY_STATS").is_ok_and(|value| value == "1");
 }
