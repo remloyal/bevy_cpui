@@ -58,7 +58,7 @@ impl<A: cpui::App + Send + Sync + 'static> Plugin for CpuiPlugin<A> {
             .expect("CpuiPlugin can only be added to one App");
 
         app.insert_resource(CpuiApp(inner.app));
-        let appearance = CpuiAppearance::from_theme(inner.config.theme.clone());
+        let appearance = CpuiAppearance::from_theme(inner.config.theme);
         app.insert_resource(inner.config);
         app.insert_resource(appearance);
         app.init_resource::<CpuiPerf>();
@@ -96,7 +96,7 @@ where
         let config = world.resource::<CpuiConfig>();
         (
             config.surface.clone(),
-            config.theme.clone(),
+            config.theme,
             config.scale_override,
             config.log_perf,
         )
@@ -142,7 +142,9 @@ where
     // Offscreen hosts still present a single logical window; declaring it lets
     // window-anchored overlays (toasts, popups) resolve their placement.
     ctx.set_windows(cpui::Window::MAIN, &[cpui::Window::MAIN]);
-    world.resource::<CpuiAppearance>().apply(&mut ctx);
+    world
+        .resource::<CpuiAppearance>()
+        .apply(&mut ctx, transparent);
     let dirty = world.resource::<CpuiDirty>().clone();
     let proxy = world
         .get_resource::<EventLoopProxyWrapper>()

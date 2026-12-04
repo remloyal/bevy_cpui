@@ -8,7 +8,7 @@ description = "Embed CPUI (CPU-rendered immediate-mode UI) into Bevy as a textur
 publish = false
 
 [dependencies]
-bevy = "0.20"
+bevy = { version = "0.20", features = ["system_clipboard"] }
 cpui = "=0.1.3"
 
 # Transparent Offscreen support was merged upstream in PR #121 and is not in

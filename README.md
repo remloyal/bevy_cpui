@@ -95,9 +95,11 @@ ui.row().w_fill().h_fill().children(|ui| {
 // ... then ui.alert_dialog(...) at the root, so it centers in the window.
 ```
 
-The plugin makes the root `theme.background` transparent in `FullWindow` mode.
-If the app switches themes at runtime it must keep alpha at zero (the demo does
-this with `theme.background = theme.background.alpha(0.0)`).
+The plugin zeroes the `theme.background` alpha of both `CpuiAppearance` themes in
+`FullWindow` mode, so an app that paints the root with `ui.theme().background`
+leaves the scene visible even after a runtime theme switch. An app that calls
+`ui.set_theme` itself must keep the alpha at zero (the demo does this with
+`theme.background = theme.background.alpha(0.0)`).
 
 The user's app is inserted as `CpuiApp<A>`, so regular systems can read the same
 state. Advanced consumers can take `CpuiTexture(Handle<Image>)` and put the
@@ -159,6 +161,21 @@ to know which pixels actually belong to CPUI:
   application shortcuts, while text fields still receive keys through
   `text_focus`. Apps reading raw `ButtonInput`/`KeyboardInput` should gate their
   own systems on this resource if they need the same policy.
+- Keyboard semantics follow CPUI's own window host. Every key press fills
+  `cpui::Input::shortcuts`, so menu accelerators, `ui.action` and
+  `ui.shortcut_pressed` work; Space and Enter activate the focused widget;
+  Ctrl/Cmd+A/C/X select/copy/cut; Option+arrows on macOS (Ctrl+arrows elsewhere)
+  move by word, and Cmd+arrows on macOS jump to the line ends. Typed text is not
+  forwarded while Command/Control is held (AltGr still types).
+- IME composition follows text focus: the plugin enables the window input method
+  while CPUI reports `FrameOutput::ime`, places the candidate window from
+  `FrameOutput::ime_area`, and forwards preedit/commit text. Some IMEs (Sogou on
+  Windows was tested) only deliver the commit through winit, so no live
+  composition preview is shown, but the committed text is inserted.
+- Clipboard: CPUI copy/cut text is written to the system clipboard, and
+  Ctrl/Cmd+V pastes the clipboard's text into CPUI. The crate enables Bevy's
+  `system_clipboard` feature; without a `bevy_clipboard::Clipboard` resource
+  (custom plugin sets) clipboard operations are skipped.
 - Clicking from a CPUI widget onto a Bevy UI control works as soon as the cursor
   moves over it. A pointer that *teleports* and presses in the same event batch
   can lose the first click; this reproduces without the overlay (outside the
@@ -273,7 +290,13 @@ transparent path is not a fit for 4K/120 Hz overlays or mobile bandwidth budgets
 
 - Mouse position, primary press/release/hold, right-button press, wheel
   (line and pixel units, 32 px per line).
-- Keyboard editing/navigation keys, shift/command modifiers, typed text.
+- Keyboard editing/navigation keys, Space/Enter activation, Command/Ctrl
+  shortcuts and actions, shift/command modifiers, typed text (not while a
+  command key is held).
+- IME composition: the window input method is enabled on CPUI text focus, the
+  candidate area follows CPUI's `ime_area`, and preedit/commit text is forwarded.
+- Clipboard copy/cut and Ctrl/Cmd+V paste through Bevy's `Clipboard` resource
+  (`system_clipboard` is enabled).
 - CPUI cursor icon requests, window title requests, quit requests.
 - Resize and DPI-scale changes in both modes.
 - Panel mode and transparent full-window mode, including a full-window CPUI
@@ -285,16 +308,15 @@ transparent path is not a fit for 4K/120 Hz overlays or mobile bandwidth budgets
 - Verified interactively: full-window transparency with the 3D scene behind,
   CPUI alert dialog Cancel/Delete, theme switching, tab switching, wheel
   scrolling, select dropdown, menu bar, dropdown menu, table/tree/accordion,
-  date/color pickers, spinner/skeleton, window resize, and both surface modes
-  at 1280×800 and at 2K with `CPUI_SCALE=0.75`.
+  date/color pickers, spinner/skeleton, window resize, both surface modes at
+  1280×800 and at 2K with `CPUI_SCALE=0.75`, Space activation of a focused
+  control, Ctrl+A/C writing the system clipboard, Ctrl+V pasting it back, and a
+  Chinese IME commit reaching a CPUI text field.
 
 ## Not wired (prototype scope)
 
-- IME / CJK composition. `FrameOutput::ime` is only used to gate keyboard
-  forwarding; `Input::preedit`/`preedit_cursor` are not fed.
-- Clipboard copy/paste. `FrameOutput::clipboard` is ignored and paste is not
-  read back.
 - File dialogs, drag-and-drop files, multiple CPUI windows, accessibility tree.
+- Clipboard images (text is supported).
 - Toast in `FullWindow` mode has not been verified; the CPUI host previously
   ran it in panel mode. The transparent path should support it, but it needs a
   dedicated test.

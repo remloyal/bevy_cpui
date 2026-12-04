@@ -51,11 +51,20 @@ pub struct CpuiRuntime {
     pub(crate) pending_release: bool,
     /// Whether CPUI last reported that a text widget wants keyboard input.
     pub(crate) text_focus: bool,
+    /// Composing text of the input method, kept until it commits or is cancelled.
+    pub(crate) preedit: String,
+    /// Cursor range inside `preedit`, if the input method shows one.
+    pub(crate) preedit_cursor: Option<(usize, usize)>,
+    /// Whether the plugin turned the window's input method on for CPUI.
+    pub(crate) ime_owned: bool,
+    /// Clipboard text still being read (asynchronous on the web).
+    pub(crate) pending_paste: Option<bevy::clipboard::ClipboardRead>,
     /// Last cursor icon applied to the window.
     pub(crate) cursor: Option<SystemCursorIcon>,
 }
 
 impl CpuiRuntime {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         ctx: cpui::Context,
         target: cpui::Offscreen,
@@ -90,6 +99,10 @@ impl CpuiRuntime {
             primary_down: false,
             pending_release: false,
             text_focus,
+            preedit: String::new(),
+            preedit_cursor: None,
+            ime_owned: false,
+            pending_paste: None,
             cursor: None,
         }
     }

@@ -1,8 +1,9 @@
+use bevy::clipboard::Clipboard;
 use bevy::input::ButtonState;
 use bevy::input::keyboard::{KeyCode, KeyboardInput};
 use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
+use bevy::window::{Ime, PrimaryWindow};
 
 use crate::config::{CpuiConfig, CpuiInputState};
 use crate::convert;
@@ -79,8 +80,9 @@ fn snapshot_has_alpha(snapshot: &cpui::Snapshot, cursor: Vec2, scale: f32) -> bo
 
 /// Forwards Bevy's window/input state into `cpui::Context::input`.
 ///
-/// CPUI clears `Input` at the end of every frame, so held state (`pointer`,
-/// `down`, `shift`, `command`) has to be rewritten every frame.
+/// CPUI clears `Input` at the end of every frame, so held state (`pointer`, `down`, `shift`,
+/// `command`) and the input method's composition have to be rewritten every frame.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_input(
     mut runtime: Option<NonSendMut<CpuiRuntime>>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -89,6 +91,8 @@ pub(crate) fn forward_input(
     scroll: Res<AccumulatedMouseScroll>,
     config: Res<CpuiConfig>,
     mut keyboard: MessageReader<KeyboardInput>,
+    mut ime: MessageReader<Ime>,
+    mut clipboard: Option<ResMut<Clipboard>>,
     time: Res<Time<Real>>,
 ) {
     // The runtime only exists when the setup system found a primary window.
@@ -102,16 +106,25 @@ pub(crate) fn forward_input(
     let mut input = cpui::Input::default();
     input.time = Some(runtime.base + time.elapsed());
 
+    // A clipboard read completes asynchronously on the web; apply it when it is ready.
+    if let Some(mut read) = runtime.pending_paste.take() {
+        if let Some(result) = read.poll_result() {
+            if let Ok(text) = result {
+                input.text.push_str(&text);
+            }
+        } else {
+            runtime.pending_paste = Some(read);
+        }
+    }
+
     let size = runtime.logical_size;
     let cursor = window.cursor_position();
     let inside = cursor.is_some_and(|c| c.x >= 0.0 && c.y >= 0.0 && c.x < size.x && c.y < size.y);
 
     // The panel is anchored at (0, 0), so the window cursor position is already
     // in the panel's local logical coordinates.
-    if inside {
-        if let Some(c) = cursor {
-            input.pointer = Some((c.x, c.y));
-        }
+    if let Some(c) = cursor.filter(|_| inside) {
+        input.pointer = Some((c.x, c.y));
     }
 
     let left = MouseButton::Left;
@@ -148,13 +161,14 @@ pub(crate) fn forward_input(
         input.scroll_x = pixels.x;
     }
 
-    input.shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-
-    #[cfg(target_os = "macos")]
-    let command = keys.pressed(KeyCode::SuperLeft) || keys.pressed(KeyCode::SuperRight);
-    #[cfg(not(target_os = "macos"))]
-    let command = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-    input.command = command;
+    let modifiers = convert::Modifiers {
+        ctrl: keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight),
+        alt: keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight),
+        shift: keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight),
+        super_key: keys.pressed(KeyCode::SuperLeft) || keys.pressed(KeyCode::SuperRight),
+    };
+    input.shift = modifiers.shift;
+    input.command = modifiers.command(convert::APPLE);
 
     // Always drain the keyboard messages so they cannot be replayed on a later
     // frame; only apply them while CPUI owns the keyboard. In overlay mode a
@@ -169,43 +183,91 @@ pub(crate) fn forward_input(
             continue;
         }
 
-        if let Some(text) = &event.text {
-            for ch in text.chars() {
-                if !ch.is_control() {
-                    input.text.push(ch);
+        // CPUI matches accelerators, actions and `Ui::shortcut_pressed` against
+        // `Input::shortcuts`, and derives its editing keys from the same shortcut.
+        let shortcut = convert::shortcut(
+            &event.logical_key,
+            event.key_code,
+            modifiers,
+            convert::APPLE,
+        );
+        if !event.repeat
+            && let Some(shortcut) = shortcut
+        {
+            input.shortcuts.push(shortcut);
+        }
+
+        // Command/Ctrl+V inserts the clipboard's text; on the web the read may finish later.
+        if let Some(shortcut) = shortcut
+            && convert::pastes(shortcut, convert::APPLE)
+        {
+            if let Some(clipboard) = clipboard.as_mut() {
+                let mut read = clipboard.fetch_text();
+                if let Some(result) = read.poll_result() {
+                    if let Ok(text) = result {
+                        input.text.push_str(&text);
+                    }
+                } else {
+                    runtime.pending_paste = Some(read);
                 }
             }
+            continue;
         }
 
-        if let Some(key) = convert::key(event.key_code, command) {
-            let repeat_ok = matches!(
-                key,
-                cpui::Key::Backspace
-                    | cpui::Key::Delete
-                    | cpui::Key::Left
-                    | cpui::Key::Right
-                    | cpui::Key::Up
-                    | cpui::Key::Down
-                    | cpui::Key::WordLeft
-                    | cpui::Key::WordRight
-            );
-            if !event.repeat || repeat_ok {
-                input.keys.push(key);
+        match shortcut.and_then(|shortcut| convert::editing(shortcut, convert::APPLE)) {
+            Some(key) => {
+                if !event.repeat || convert::repeats(key) {
+                    input.keys.push(key);
+                }
+                // A held Space keeps typing, as it does in CPUI's own window.
+                if key == cpui::Key::Space {
+                    input.text.push(' ');
+                }
+            }
+            // Text arrives with the key press, except while a command key is held.
+            None if convert::types_text(shortcut, event.text.as_deref(), modifiers) => {
+                for ch in event.text.as_deref().unwrap_or_default().chars() {
+                    if !ch.is_control() {
+                        input.text.push(ch);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    // Input method composition belongs to a CPUI text field; drain it either way.
+    let mut ime_changed = false;
+    for event in ime.read() {
+        match event {
+            Ime::Preedit { value, cursor, .. } => {
+                runtime.preedit.clone_from(value);
+                runtime.preedit_cursor = *cursor;
+                ime_changed = true;
+            }
+            Ime::Commit { value, .. } => {
+                runtime.preedit.clear();
+                runtime.preedit_cursor = None;
+                ime_changed = true;
+                if runtime.text_focus {
+                    input.text.push_str(value);
+                }
+            }
+            Ime::Enabled { .. } => {}
+            Ime::Disabled { .. } => {
+                runtime.preedit.clear();
+                runtime.preedit_cursor = None;
+                ime_changed = true;
             }
         }
     }
-
-    if keyboard_active && command {
-        if keys.just_pressed(KeyCode::KeyA) {
-            input.keys.push(cpui::Key::SelectAll);
-        }
-        if keys.just_pressed(KeyCode::KeyC) {
-            input.keys.push(cpui::Key::Copy);
-        }
-        if keys.just_pressed(KeyCode::KeyX) {
-            input.keys.push(cpui::Key::Cut);
-        }
+    if !runtime.text_focus {
+        runtime.preedit.clear();
+        runtime.preedit_cursor = None;
     }
+    // CPUI keeps the composition between frames, so it is rewritten every frame.
+    input.preedit.clone_from(&runtime.preedit);
+    input.preedit_cursor = runtime.preedit_cursor;
 
     // CPUI can skip a frame when none of its inputs changed and it is settled.
     let events = input.pressed
@@ -217,6 +279,8 @@ pub(crate) fn forward_input(
         || !input.keys.is_empty()
         || !input.text.is_empty()
         || !input.shortcuts.is_empty()
+        || !input.preedit.is_empty()
+        || ime_changed
         || !input.dropped.is_empty()
         || input.file_dialog.is_some();
     let pointer_moved = input.pointer != runtime.last_pointer;
@@ -233,6 +297,10 @@ pub(crate) fn forward_input(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
+    use bevy::input::keyboard::Key as LogicalKey;
+
     use super::*;
 
     fn snapshot() -> cpui::Snapshot {
@@ -241,6 +309,189 @@ mod tests {
             width: 2,
             height: 2,
         }
+    }
+
+    /// A minimal app whose only system is the input bridge; `text_focus` is on so keyboard
+    /// input is forwarded without a real window manager.
+    fn test_app() -> (App, Entity) {
+        let mut app = App::new();
+        app.add_message::<KeyboardInput>();
+        app.add_message::<Ime>();
+        app.init_resource::<ButtonInput<MouseButton>>();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        app.init_resource::<AccumulatedMouseScroll>();
+        app.init_resource::<CpuiConfig>();
+        app.insert_resource(Time::<Real>::default());
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+
+        let target =
+            cpui::Offscreen::new_transparent(320.0, 200.0, 1.0).expect("a transparent target");
+        let ctx = cpui::Context::new(cpui::Theme::dark());
+        app.world_mut().insert_non_send(CpuiRuntime::new(
+            ctx,
+            target,
+            Handle::default(),
+            Vec2::new(320.0, 200.0),
+            1.0,
+            Instant::now(),
+            true,
+            true,
+            Vec::new(),
+            false,
+            None,
+            false,
+        ));
+        app.add_systems(PreUpdate, forward_input);
+        (app, window)
+    }
+
+    fn press_key(
+        app: &mut App,
+        window: Entity,
+        key_code: KeyCode,
+        logical_key: LogicalKey,
+        text: Option<&str>,
+    ) {
+        app.world_mut().write_message(KeyboardInput {
+            key_code,
+            logical_key,
+            state: ButtonState::Pressed,
+            text: text.map(Into::into),
+            repeat: false,
+            window,
+        });
+    }
+
+    fn hold_command(app: &mut App) {
+        let key = if convert::APPLE {
+            KeyCode::SuperLeft
+        } else {
+            KeyCode::ControlLeft
+        };
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(key);
+    }
+
+    fn input(app: &App) -> &cpui::Input {
+        &app.world().non_send::<CpuiRuntime>().ctx.input
+    }
+
+    #[test]
+    fn space_is_forwarded_as_an_activation_key() {
+        let (mut app, window) = test_app();
+        press_key(
+            &mut app,
+            window,
+            KeyCode::Space,
+            LogicalKey::Space,
+            Some(" "),
+        );
+        app.update();
+
+        let input = input(&app);
+        assert!(input.keys.contains(&cpui::Key::Space));
+        assert_eq!(input.text, " ");
+        assert!(
+            input
+                .shortcuts
+                .iter()
+                .any(|shortcut| shortcut.key == cpui::KeyCode::Named(cpui::Key::Space))
+        );
+    }
+
+    #[test]
+    fn command_copy_is_not_typed() {
+        let (mut app, window) = test_app();
+        hold_command(&mut app);
+        press_key(
+            &mut app,
+            window,
+            KeyCode::KeyC,
+            LogicalKey::Character("c".into()),
+            Some("c"),
+        );
+        app.update();
+
+        let input = input(&app);
+        assert!(input.keys.contains(&cpui::Key::Copy));
+        assert!(input.text.is_empty());
+        assert!(input.shortcuts.iter().any(|shortcut| {
+            shortcut.key == cpui::KeyCode::Char('c')
+                && if convert::APPLE {
+                    shortcut.mods.cmd
+                } else {
+                    shortcut.mods.ctrl
+                }
+        }));
+    }
+
+    #[test]
+    fn typing_keeps_its_text() {
+        let (mut app, window) = test_app();
+        press_key(
+            &mut app,
+            window,
+            KeyCode::KeyA,
+            LogicalKey::Character("a".into()),
+            Some("a"),
+        );
+        app.update();
+
+        let input = input(&app);
+        assert_eq!(input.text, "a");
+        assert!(input.keys.is_empty());
+    }
+
+    #[test]
+    fn paste_without_a_clipboard_resource_is_ignored() {
+        // The test app has no `Clipboard` resource; the shortcut still reaches CPUI, but no
+        // text is inserted (and nothing panics).
+        let (mut app, window) = test_app();
+        hold_command(&mut app);
+        press_key(
+            &mut app,
+            window,
+            KeyCode::KeyV,
+            LogicalKey::Character("v".into()),
+            None,
+        );
+        app.update();
+
+        let input = input(&app);
+        assert!(input.text.is_empty());
+        assert!(
+            input
+                .shortcuts
+                .iter()
+                .any(|shortcut| shortcut.key == cpui::KeyCode::Char('v'))
+        );
+    }
+
+    #[test]
+    fn preedit_persists_until_it_commits() {
+        let (mut app, window) = test_app();
+        app.world_mut().write_message(Ime::Preedit {
+            window,
+            value: "に".into(),
+            cursor: Some((0, 0)),
+        });
+        app.update();
+        let preedit = input(&app);
+        assert_eq!(preedit.preedit, "に");
+        assert_eq!(preedit.preedit_cursor, Some((0, 0)));
+
+        app.world_mut().write_message(Ime::Commit {
+            window,
+            value: "日本".into(),
+        });
+        app.update();
+        let committed = input(&app);
+        assert!(committed.preedit.is_empty());
+        assert_eq!(committed.text, "日本");
     }
 
     #[test]

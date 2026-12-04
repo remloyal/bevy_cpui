@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use bevy::app::AppExit;
 use bevy::asset::RenderAssetUsages;
+use bevy::clipboard::Clipboard;
 use bevy::image::ImageSampler;
 use bevy::prelude::*;
 use bevy::render::RenderApp;
@@ -179,7 +180,7 @@ fn write_pixel_rect(
 /// Bounding box of differing pixels, in physical pixels, inclusive.
 fn dirty_bounds(prev: &[u32], next: &[u32], width: u32) -> Option<(u32, u32, u32, u32)> {
     let w = width as usize;
-    if w == 0 || prev.len() != next.len() || prev.len() % w != 0 {
+    if w == 0 || prev.len() != next.len() || !prev.len().is_multiple_of(w) {
         return None;
     }
 
@@ -233,6 +234,7 @@ impl FrameSignals {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_cpui<A>(
     mut commands: Commands,
     mut runtime: Option<NonSendMut<CpuiRuntime>>,
@@ -245,6 +247,7 @@ pub(crate) fn render_cpui<A>(
     dirty: Res<CpuiDirty>,
     mut perf: ResMut<CpuiPerf>,
     mut patch: ResMut<CpuiPatch>,
+    mut clipboard: Option<ResMut<Clipboard>>,
     time: Res<Time<Real>>,
 ) where
     A: cpui::App + Send + Sync + 'static,
@@ -253,7 +256,7 @@ pub(crate) fn render_cpui<A>(
         return;
     };
     if appearance.is_changed() {
-        appearance.apply(&mut runtime.ctx);
+        appearance.apply(&mut runtime.ctx, runtime.transparent);
     }
     let dirty_frame = dirty.take();
     let Ok((window_entity, mut window)) = windows.single_mut() else {
@@ -327,8 +330,8 @@ pub(crate) fn render_cpui<A>(
             // background; swap to a contrasting background for one frame, then
             // draw the real theme. The second frame also completes CPUI's
             // double-buffered presentation.
-            let real_theme = runtime.ctx.theme().clone();
-            let mut contrast = real_theme.clone();
+            let real_theme = *runtime.ctx.theme();
+            let mut contrast = real_theme;
             contrast.background = if real_theme.background == cpui::Color::hex(0xffffff) {
                 cpui::Color::hex(0x000000)
             } else {
@@ -520,10 +523,10 @@ pub(crate) fn render_cpui<A>(
     }
     let copy_time = start.elapsed();
 
-    if let Some(title) = &output.title {
-        if window.title != *title {
-            window.title.clone_from(title);
-        }
+    if let Some(title) = &output.title
+        && window.title != *title
+    {
+        window.title.clone_from(title);
     }
     let icon = convert::cursor_icon(output.cursor);
     if runtime.cursor != Some(icon) {
@@ -533,6 +536,31 @@ pub(crate) fn render_cpui<A>(
             .insert(CursorIcon::System(icon));
     }
     runtime.text_focus = output.ime;
+
+    // The window's input method follows CPUI's text focus. It is only switched off again when
+    // the plugin was the one that switched it on, so an app's own IME setting survives.
+    if runtime.text_focus && !window.ime_enabled {
+        window.ime_enabled = true;
+        runtime.ime_owned = true;
+    } else if !runtime.text_focus && runtime.ime_owned {
+        window.ime_enabled = false;
+        runtime.ime_owned = false;
+    }
+    if let Some(area) = output.ime_area {
+        // The surface sits at the window's origin, so CPUI's logical pixels are the window's.
+        let position = Vec2::new(area.x, area.y);
+        if window.ime_position != position {
+            window.ime_position = position;
+        }
+    }
+
+    // Copied or cut text goes to the system clipboard.
+    if let Some(text) = &output.clipboard
+        && let Some(clipboard) = clipboard.as_mut()
+        && let Err(error) = clipboard.set_text(text.as_str())
+    {
+        warn!("cpui: failed to write the clipboard: {error}");
+    }
 
     if output.quit || output.close_window {
         commands.write_message(AppExit::Success);
@@ -561,10 +589,7 @@ mod tests {
     fn dirty_bounds_covers_one_changed_pixel() {
         let mut next = vec![0u32; 4 * 3];
         next[4 + 2] = 0xffff_ffff;
-        assert_eq!(
-            dirty_bounds(&vec![0u32; 4 * 3], &next, 4),
-            Some((2, 1, 2, 1))
-        );
+        assert_eq!(dirty_bounds(&[0u32; 4 * 3], &next, 4), Some((2, 1, 2, 1)));
     }
 
     #[test]

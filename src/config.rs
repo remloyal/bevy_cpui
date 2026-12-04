@@ -69,8 +69,18 @@ pub struct CpuiAppearance {
 }
 
 impl CpuiAppearance {
-    pub(crate) fn apply(&self, ctx: &mut cpui::Context) {
-        ctx.set_themes(self.light.clone(), self.dark.clone());
+    /// Applies both themes and the appearance policy to `ctx`.
+    ///
+    /// A transparent surface gets themes whose background has zero alpha, so an app that paints
+    /// `theme.background` at its root leaves the scene visible.
+    pub(crate) fn apply(&self, ctx: &mut cpui::Context, transparent: bool) {
+        let mut light = self.light;
+        let mut dark = self.dark;
+        if transparent {
+            light.background = light.background.alpha(0.0);
+            dark.background = dark.background.alpha(0.0);
+        }
+        ctx.set_themes(light, dark);
         ctx.set_system_dark(self.system_dark);
         ctx.set_appearance(self.mode);
     }
@@ -79,11 +89,7 @@ impl CpuiAppearance {
     pub fn from_theme(theme: cpui::Theme) -> Self {
         let dark = theme.is_dark();
         Self {
-            light: if dark {
-                cpui::Theme::light()
-            } else {
-                theme.clone()
-            },
+            light: if dark { cpui::Theme::light() } else { theme },
             dark: if dark { theme } else { cpui::Theme::dark() },
             mode: if dark {
                 cpui::Appearance::Dark
