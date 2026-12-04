@@ -17,8 +17,9 @@ Two surface modes are available:
 
 ![CPUI transparent overlay over a Bevy scene](docs/panel_demo.png)
 
-> Status: prototype. Transparent offscreen support needs CPUI after upstream
-> PR #121; `Cargo.toml` pins the merged `dev` commit until 0.1.4 is released.
+> Status: prototype. Transparent offscreen support needs CPUI after the 0.1.3
+> release; `Cargo.toml` pins upstream `dev` at `fc28825` until 0.1.4 is
+> published.
 
 ## Run
 
@@ -27,7 +28,16 @@ cargo run --release --example panel_demo
 
 # opaque sidebar mode
 CPUI_PANEL=1 cargo run --release --example panel_demo
+
+# HUD cards over Bevy content
+cargo run --release --example hud_cards
+CPUI_IDLE_SKIP=1 cargo run --release --example hud_cards
+CPUI_WIDTH=2048 CPUI_HEIGHT=1152 CPUI_SCALE=0.75 cargo run --release --example hud_cards
 ```
+
+`CPUI_IDLE_SKIP=1` stops calling `Context::frame` while CPUI is settled.
+`CPUI_SCALE` sets `scale_override`; `CPUI_WIDTH`/`CPUI_HEIGHT` set the window
+size and `CPUI_FULLSCREEN=1` asks for a borderless fullscreen window.
 
 The demo uses `CpuiSurface::FullWindow` by default. The left sidebar is opaque CPUI; the
 rest of the window is transparent, so the Bevy cube and the Bevy HUD show
@@ -93,6 +103,42 @@ The user's app is inserted as `CpuiApp<A>`, so regular systems can read the same
 state. Advanced consumers can take `CpuiTexture(Handle<Image>)` and put the
 texture on a world-space quad or sprite.
 
+### Themes and appearance
+
+`CpuiAppearance` owns both themes and the light/dark/system policy:
+
+```rust
+use bevy_cpui::CpuiAppearance;
+
+fn switch(mut appearance: ResMut<CpuiAppearance>) {
+    appearance.mode = cpui::Appearance::Light;
+}
+```
+
+The render system applies a changed `CpuiAppearance` before the next CPUI frame
+and forces that frame even while idle skipping. `CpuiAppearance::from_theme`
+keeps the initial theme and fills in the opposite default theme, so
+`CpuiConfig::theme` still works on its own.
+
+### Forcing a frame
+
+CPUI mutations that happen inside `CpuiApp<A>` are invisible to Bevy's change
+detection; the CPUI frame itself is driven by CPUI input and damage. To request
+a frame from a system or another thread, mark `CpuiDirty`:
+
+```rust
+use bevy_cpui::CpuiDirty;
+
+fn reload(mut dirty: ResMut<CpuiDirty>) {
+    dirty.mark();
+}
+```
+
+The plugin also installs a `cpui::Waker` on the context: when CPUI asks to be
+woken, it marks the same resource and, if Bevy's winit loop is present, sends a
+`WinitUserEvent::WakeUp`. `CpuiDirty` is an `Arc<AtomicBool>`, so a background
+task can clone it and call `mark()` without touching the world.
+
 ### Input pass-through
 
 In `FullWindow` mode the overlay covers the whole window, so Bevy picking needs
@@ -106,14 +152,33 @@ to know which pixels actually belong to CPUI:
 - The CPUI `alert_dialog` scrim paints the entire window, so an open modal blocks
   the scene and Bevy UI behind it; Cancel/Delete still reach CPUI directly.
 - `CpuiInputState { pointer_over_ui, text_focus }` is refreshed every frame.
-  Keyboard input is forwarded only while a CPUI text field has focus or the
-  pointer is over painted UI; scroll is forwarded only when the pointer is over
-  painted UI. Apps reading raw `ButtonInput`/`KeyboardInput` should gate their
+  Keyboard input is forwarded only while a CPUI text field has focus or, when
+  `CpuiConfig::keyboard_over_pointer` is true (the default), the pointer is over
+  painted UI; scroll is forwarded only when the pointer is over painted UI.
+  HUD cards set `keyboard_over_pointer: false` so hovering a card does not steal
+  application shortcuts, while text fields still receive keys through
+  `text_focus`. Apps reading raw `ButtonInput`/`KeyboardInput` should gate their
   own systems on this resource if they need the same policy.
 - Clicking from a CPUI widget onto a Bevy UI control works as soon as the cursor
   moves over it. A pointer that *teleports* and presses in the same event batch
   can lose the first click; this reproduces without the overlay (outside the
   window) and is Bevy picking behavior, not overlay blocking.
+
+## HUD cards
+
+`examples/hud_cards.rs` puts one full-window transparent CPUI surface over a 3D
+scene and paints only four cards. Each card is an `ui.overlay(Place::At(..))`
+positioned from the Bevy content rectangle, read from `ComputedNode` and
+`UiGlobalTransform` in `PostUpdate` after `UiSystems::Layout`. Everything
+outside the cards stays transparent: the scene shows through and clicks, scroll
+and keys pass to Bevy. The config sets `keyboard_over_pointer: false`, so
+hovering a card does not take application shortcuts; the card's text field
+still gets keys through text focus.
+
+Verified at 1280×800 and at 2K with `CPUI_SCALE=0.75`: a Bevy button click
+inside the content frame increments only the Bevy counter, a CPUI `Card action`
+click increments only the card counter, and hovering does not steal keyboard
+focus.
 
 ## How it works
 
@@ -145,13 +210,12 @@ Panel mode:
 
 FullWindow mode:
 
-- `Offscreen::new_transparent` keeps a transparent `Snapshot`.
-  `Context::frame` routes transparent targets to
-  `Renderer::draw_transparent_into`, which paints the frame on black and white
-  to recover **premultiplied** alpha.
+- `Offscreen::new_transparent` keeps a transparent `Snapshot`. On a transparent
+  target the renderer paints the frame on black and on white and recovers
+  **premultiplied** alpha from the difference.
 - When the paints, theme and size are unchanged CPUI keeps the previous image,
   reports `damaged == 0` and skips rasterization. Changed frames still rasterize
-  the whole frame twice (black + white).
+  the whole frame twice (black + white) on upstream `dev`.
 - The plugin unpremultiplies to straight alpha in BGRA, uploads it, and displays
   a full-window `ImageNode`. Transparent pixels let the 3D scene and Bevy HUD
   show through; the CPUI dialog scrim dims them.
@@ -173,19 +237,21 @@ Shared:
 
 Transparent offscreen targets were merged upstream in
 [DEEIX-AI/cpui PR #121](https://github.com/DEEIX-AI/cpui/pull/121), after the
-0.1.3 release. `Cargo.toml` keeps `cpui = "=0.1.3"` and patches both CPUI
-crates to the merged commit on upstream `dev`:
+0.1.3 release; upstream `dev` also has
+[#133](https://github.com/DEEIX-AI/cpui/pull/133) (frameless, transparent and
+click-through native windows, which this crate does not use). `Cargo.toml`
+keeps `cpui = "=0.1.3"` and patches both CPUI crates to upstream `dev`:
 
 ```toml
 [patch.crates-io]
-cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "73826464ffe1006d9b026855db96f44ce0a17e11" }
-cpui-render = { git = "https://github.com/DEEIX-AI/cpui", rev = "73826464ffe1006d9b026855db96f44ce0a17e11" }
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "fc2882525c03a3e2dd074a6170295111b9384f9b" }
+cpui-render = { git = "https://github.com/DEEIX-AI/cpui", rev = "fc2882525c03a3e2dd074a6170295111b9384f9b" }
 ```
 
 The rev is a full commit SHA on purpose: `dev` keeps moving. Once CPUI 0.1.4 is
 released on crates.io, delete the patch and bump the dependency; the host API
-used here (`Offscreen::new_transparent`, `Context::frame`, `Snapshot`) is
-unchanged.
+used here (`Offscreen::new_transparent`, `Context::frame`, `Snapshot`,
+`Context::set_waker`, `CpuiAppearance`) is unchanged.
 
 ## CPUI vs bevy_egui
 
@@ -212,10 +278,15 @@ transparent path is not a fit for 4K/120 Hz overlays or mobile bandwidth budgets
 - Resize and DPI-scale changes in both modes.
 - Panel mode and transparent full-window mode, including a full-window CPUI
   `alert_dialog` whose Cancel/Delete buttons are CPUI widgets.
+- `CpuiAppearance` runtime theme switching, `CpuiDirty`/`cpui::Waker` frame
+  requests, idle skipping and dirty-rectangle uploads.
+- HUD cards over Bevy content: transparent pass-through, per-pixel picking, and
+  card clicks isolated from Bevy clicks.
 - Verified interactively: full-window transparency with the 3D scene behind,
   CPUI alert dialog Cancel/Delete, theme switching, tab switching, wheel
   scrolling, select dropdown, menu bar, dropdown menu, table/tree/accordion,
-  date/color pickers, spinner/skeleton, and window resize.
+  date/color pickers, spinner/skeleton, window resize, and both surface modes
+  at 1280×800 and at 2K with `CPUI_SCALE=0.75`.
 
 ## Not wired (prototype scope)
 
@@ -243,7 +314,12 @@ full-window mode uses a 1280×800 logical surface (1600×1000 physical).
 | Copy/unpremultiply per dirty frame | ~0.36 ms | ~0.7 ms small patch; ~7–10 ms full-window |
 | Texture upload, idle | 0 B | 0 B (zero damaged, host skips the diff) |
 | Texture upload, dirty | ~2.1 MB | up to ~6.1 MB; small patches while hovering |
-| Damaged area reported | actual area | full frame when changed, 0 when unchanged |
+| Damaged area reported | actual area | declared change area; whole frame on theme/size changes, 0 when unchanged |
+
+At 2K (2560×1440 logical) a changed full-window frame costs ~11.5 ms at native
+scale and ~4.3 ms with `CPUI_SCALE=0.75`; idle stays at ~0.06 ms and uploads
+nothing. A small widget change still rasterizes the whole frame but uploads only
+its bounding box.
 
 The transparent path only rasterizes when something changed; unchanged frames
 keep the previous image and report zero damage. Changed frames still rasterize
