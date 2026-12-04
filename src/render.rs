@@ -202,6 +202,37 @@ fn dirty_bounds(prev: &[u32], next: &[u32], width: u32) -> Option<(u32, u32, u32
     top.map(|y0| (left as u32, y0 as u32, right as u32, bottom as u32))
 }
 
+/// Host-side reasons to render a frame even when CPUI is settled.
+#[derive(Clone, Copy, Default)]
+struct FrameSignals {
+    /// CPUI-relevant input changed this frame.
+    input_dirty: bool,
+    /// A system mutated `CpuiApp<A>`.
+    app_changed: bool,
+    /// `CpuiAppearance` changed and must be applied.
+    appearance_changed: bool,
+    /// `CpuiDirty` was marked, for example by the CPUI waker.
+    external_dirty: bool,
+    /// The previous CPUI frame asked to be drawn again.
+    last_repaint: bool,
+    /// A timed redraw requested by CPUI is due.
+    wake_due: bool,
+    /// A different widget (or scroll area) is under the pointer.
+    hover_changed: bool,
+}
+
+impl FrameSignals {
+    fn needs_frame(self) -> bool {
+        self.input_dirty
+            || self.app_changed
+            || self.appearance_changed
+            || self.external_dirty
+            || self.last_repaint
+            || self.wake_due
+            || self.hover_changed
+    }
+}
+
 pub(crate) fn render_cpui<A>(
     mut commands: Commands,
     mut runtime: Option<NonSendMut<CpuiRuntime>>,
@@ -341,13 +372,16 @@ pub(crate) fn render_cpui<A>(
         // and layout even when upstream skips rasterization.
         let now = runtime.base + time.elapsed();
         let draw = !runtime.idle_skip
-            || runtime.input_dirty
-            || user.is_changed()
-            || appearance.is_changed()
-            || dirty_frame
-            || runtime.last_repaint
-            || runtime.last_wake.is_some_and(|wake| now >= wake)
-            || runtime.ctx.hover_changed();
+            || FrameSignals {
+                input_dirty: runtime.input_dirty,
+                app_changed: user.is_changed(),
+                appearance_changed: appearance.is_changed(),
+                external_dirty: dirty_frame,
+                last_repaint: runtime.last_repaint,
+                wake_due: runtime.last_wake.is_some_and(|wake| now >= wake),
+                hover_changed: runtime.ctx.hover_changed(),
+            }
+            .needs_frame();
         if !draw {
             runtime.input_dirty = false;
             perf.record_skip();
@@ -511,4 +545,135 @@ pub(crate) fn render_cpui<A>(
         uploaded_bytes,
         output.damaged,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_bounds_is_none_for_identical_frames() {
+        let pixels = vec![0x1122_3344u32; 4 * 3];
+        assert_eq!(dirty_bounds(&pixels, &pixels, 4), None);
+    }
+
+    #[test]
+    fn dirty_bounds_covers_one_changed_pixel() {
+        let mut next = vec![0u32; 4 * 3];
+        next[4 + 2] = 0xffff_ffff;
+        assert_eq!(
+            dirty_bounds(&vec![0u32; 4 * 3], &next, 4),
+            Some((2, 1, 2, 1))
+        );
+    }
+
+    #[test]
+    fn dirty_bounds_spans_rows_and_columns() {
+        let prev = vec![0u32; 4 * 3];
+        let mut next = prev.clone();
+        next[2] = 1;
+        next[9] = 1;
+        assert_eq!(dirty_bounds(&prev, &next, 4), Some((1, 0, 2, 2)));
+    }
+
+    #[test]
+    fn dirty_bounds_rejects_mismatched_buffers() {
+        let prev = vec![0u32; 4];
+        let next = vec![0u32; 8];
+        assert_eq!(dirty_bounds(&prev, &next, 4), None);
+        assert_eq!(dirty_bounds(&prev, &prev, 0), None);
+        assert_eq!(dirty_bounds(&prev, &prev, 3), None);
+    }
+
+    #[test]
+    fn opaque_pixels_become_bgra_with_full_alpha() {
+        let mut data = Vec::new();
+        write_pixels(&mut data, &[0x0012_3456], false);
+        assert_eq!(data, vec![0x56, 0x34, 0x12, 0xff]);
+    }
+
+    #[test]
+    fn transparent_pixels_are_unpremultiplied() {
+        let mut data = Vec::new();
+        // Premultiplied red at 50% alpha, clear, and opaque blue.
+        write_pixels(&mut data, &[0x8080_0000, 0x0012_3456, 0xff00_00ff], true);
+        assert_eq!(&data[0..4], &[0, 0, 255, 128]);
+        assert_eq!(&data[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&data[8..12], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_patch_copies_its_window_with_the_destination_stride() {
+        let source = [
+            0xff00_0001u32,
+            0xff00_0002,
+            0xff00_0003,
+            0xff00_0004,
+            0xff00_0005,
+            0xff00_0006,
+        ];
+        let mut data = vec![0u8; 4 * 4 * 4];
+        write_pixel_rect(&mut data, 16, 1, 1, &source, 3, (1, 0, 2, 1));
+        // Row 0 of the patch lands at `(1, 1)` and row 1 at `(1, 2)`.
+        assert_eq!(&data[16 + 4..16 + 8], &[0x02, 0x00, 0x00, 0xff]);
+        assert_eq!(&data[16 + 8..16 + 12], &[0x03, 0x00, 0x00, 0xff]);
+        assert_eq!(&data[2 * 16 + 4..2 * 16 + 8], &[0x05, 0x00, 0x00, 0xff]);
+        assert_eq!(&data[2 * 16 + 8..2 * 16 + 12], &[0x06, 0x00, 0x00, 0xff]);
+        // Pixels outside the patch stay untouched.
+        assert_eq!(&data[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&data[16..20], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn straight_alpha_handles_the_extremes() {
+        assert_eq!(straight_bgra(0x0012_3456), [0, 0, 0, 0]);
+        assert_eq!(straight_bgra(0xff12_3456), [0x56, 0x34, 0x12, 0xff]);
+        assert_eq!(straight_bgra(0x8012_3456), [0xab, 0x68, 0x24, 0x80]);
+    }
+
+    #[test]
+    fn idle_needs_no_frame_without_signals() {
+        assert!(!FrameSignals::default().needs_frame());
+    }
+
+    #[test]
+    fn each_signal_alone_needs_a_frame() {
+        let cases = [
+            FrameSignals {
+                input_dirty: true,
+                ..default_signals()
+            },
+            FrameSignals {
+                app_changed: true,
+                ..default_signals()
+            },
+            FrameSignals {
+                appearance_changed: true,
+                ..default_signals()
+            },
+            FrameSignals {
+                external_dirty: true,
+                ..default_signals()
+            },
+            FrameSignals {
+                last_repaint: true,
+                ..default_signals()
+            },
+            FrameSignals {
+                wake_due: true,
+                ..default_signals()
+            },
+            FrameSignals {
+                hover_changed: true,
+                ..default_signals()
+            },
+        ];
+        for case in cases {
+            assert!(case.needs_frame());
+        }
+    }
+
+    fn default_signals() -> FrameSignals {
+        FrameSignals::default()
+    }
 }

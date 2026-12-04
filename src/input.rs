@@ -230,3 +230,38 @@ pub(crate) fn forward_input(
 
     runtime.ctx.input = input;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot() -> cpui::Snapshot {
+        cpui::Snapshot {
+            pixels: vec![0, 0x80ff_ffff, 0xff00_0000, 0],
+            width: 2,
+            height: 2,
+        }
+    }
+
+    #[test]
+    fn alpha_samples_the_scaled_cursor() {
+        let snapshot = snapshot();
+        assert_eq!(snapshot_alpha(&snapshot, Vec2::new(0.5, 0.0), 2.0), 0x80);
+        assert_eq!(snapshot_alpha(&snapshot, Vec2::new(0.0, 1.0), 1.0), 0xff);
+    }
+
+    #[test]
+    fn alpha_outside_the_snapshot_is_zero() {
+        let snapshot = snapshot();
+        assert_eq!(snapshot_alpha(&snapshot, Vec2::new(-1.0, 0.0), 1.0), 0);
+        assert_eq!(snapshot_alpha(&snapshot, Vec2::new(2.0, 0.0), 1.0), 0);
+        assert_eq!(snapshot_alpha(&snapshot, Vec2::new(0.0, 2.0), 1.0), 0);
+    }
+
+    #[test]
+    fn only_painted_pixels_are_over_the_ui() {
+        let snapshot = snapshot();
+        assert!(!snapshot_has_alpha(&snapshot, Vec2::new(0.0, 0.0), 1.0));
+        assert!(snapshot_has_alpha(&snapshot, Vec2::new(1.0, 0.0), 1.0));
+    }
+}
