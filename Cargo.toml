@@ -64,3 +64,8 @@ required-features = ["demo"]
 name = "hud_cards"
 path = "examples/hud_cards.rs"
 required-features = ["demo"]
+
+[[example]]
+name = "card_backing"
+path = "examples/card_backing.rs"
+required-features = ["demo"]

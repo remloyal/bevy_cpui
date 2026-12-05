@@ -1,4 +1,4 @@
-//! A CPUI sidebar rendered on the CPU over a Bevy 3D scene rendered on the GPU.
+//! A CPUI sidebar rendered on the CPU in a full-window card over a Bevy 3D scene.
 //!
 //! The sidebar demonstrates a cross-section of CPUI's components: menu bar,
 //! tabs, cards, fields, text input, textarea, checkbox, switch, radio, toggle
@@ -6,42 +6,38 @@
 //! color picker, table, tree, accordion, virtual list, badge, kbd, avatar,
 //! alert, progress, spinner, skeleton, dropdown menu and tooltip.
 //!
-//! CPUI renders into a **full-window transparent** offscreen: the sidebar is
-//! opaque, the rest of the window is transparent, and the CPUI `alert_dialog`
-//! scrim dims the 3D scene behind the whole window.
+//! The card covers the window: the sidebar is opaque, the rest of the card is
+//! transparent, and the CPUI `alert_dialog` scrim covers the whole window. The
+//! cube and the Bevy text on the right show through the transparent pixels.
 //!
 //! Run with:
 //!
 //! ```text
-//! cargo run --release --example panel_demo
+//! cargo run --release --features demo --example panel_demo
 //! ```
 
-use bevy::prelude::{
-    App, Assets, BackgroundColor, Camera3d, Color, Commands, Component, Cuboid, DefaultPlugins,
-    DirectionalLight, Mesh, Mesh3d, MeshMaterial3d, Node, On, Pickable, PositionType, Query, Res,
-    ResMut, StandardMaterial, Startup, Text, TextColor, TextFont, Time, Transform, UiRect, Update,
-    Vec3, With,
-};
-use bevy::ui::px;
+use bevy::prelude::*;
+use bevy::text::FontSize;
+use bevy::ui::{IsDefaultUiCamera, px};
 use bevy::utils::default;
-use bevy::window::{MonitorSelection, Window, WindowMode, WindowPlugin};
-
-use bevy::ui_widgets::{Activate, Button};
-use bevy::winit::WinitSettings;
+use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowPlugin};
 
 use bevy::app::PluginGroup;
 use bevy::ecs::schedule::IntoScheduleConfigs;
-use bevy_cpui::{CpuiApp, CpuiConfig, CpuiPlugin, CpuiSurface};
-
-#[derive(Component)]
-struct Spinner;
-
-#[derive(Component)]
-struct HudText;
+use bevy::winit::WinitSettings;
+use bevy_cpui::cpui;
+use bevy_cpui::{
+    CpuiCardContext, CpuiCardFrame, CpuiCardLayout, CpuiCardRect, CpuiCardSystems, CpuiCardsConfig,
+    CpuiCardsPlugin,
+};
 
 const FRUITS: [(usize, &str); 3] = [(0, "Apple"), (1, "Banana"), (2, "Cherry")];
 const CITIES: [(usize, &str); 3] = [(0, "Shanghai"), (1, "Tokyo"), (2, "Berlin")];
 
+#[derive(Component)]
+struct Spinner;
+
+#[derive(Resource)]
 struct DemoUi {
     // Header state.
     count: u32,
@@ -98,8 +94,8 @@ impl Default for DemoUi {
     }
 }
 
-impl cpui::App for DemoUi {
-    fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+impl DemoUi {
+    fn draw(&mut self, ui: &mut cpui::Ui<'_>, _frame: CpuiCardFrame) {
         let dark_before = self.dark;
         let sidebar_bg = ui.theme().background.alpha(1.0);
 
@@ -175,8 +171,8 @@ impl cpui::App for DemoUi {
         let dialog = ui
             .alert_dialog("confirm-delete", "Delete this file?")
             .description(
-                "This dialog is drawn by CPUI over the transparent full-window surface. \
-                 The 3D scene shows through the scrim.",
+                "This dialog is drawn by CPUI as a full-window card over the \
+                 transparent card surface.",
             )
             .cancel("Cancel")
             .confirm("Delete")
@@ -191,8 +187,8 @@ impl cpui::App for DemoUi {
             } else {
                 cpui::Theme::light()
             };
-            // Keep the root background transparent so the 3D scene shows
-            // through everywhere outside widgets.
+            // Keep the root background transparent so content behind the card
+            // shows through everywhere outside widgets.
             theme.background = theme.background.alpha(0.0);
             ui.set_theme(theme);
         }
@@ -415,13 +411,6 @@ impl DemoUi {
 }
 
 fn main() {
-    // `CPUI_PANEL=1` runs the original opaque-sidebar mode; otherwise the demo
-    // uses the transparent full-window overlay.
-    let surface = if std::env::var_os("CPUI_PANEL").is_some() {
-        CpuiSurface::Panel { width: 440.0 }
-    } else {
-        CpuiSurface::FullWindow
-    };
     let width = std::env::var("CPUI_WIDTH")
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
@@ -436,6 +425,8 @@ fn main() {
         // Keep animating and processing clicks even while the window is not
         // focused; the default low-power mode is easy to mistake for dropped input.
         .insert_resource(WinitSettings::continuous())
+        .insert_resource(ClearColor(Color::srgb(0.04, 0.06, 0.08)))
+        .init_resource::<DemoUi>()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "bevy_cpui - CPUI components inside Bevy".into(),
@@ -449,15 +440,16 @@ fn main() {
             }),
             ..default()
         }))
-        .add_plugins(CpuiPlugin::new(
-            DemoUi::default(),
-            CpuiConfig {
-                surface,
-                ..CpuiConfig::default()
-            },
-        ))
+        .add_plugins(CpuiCardsPlugin::new(CpuiCardsConfig::default()))
         .add_systems(Startup, setup_scene)
-        .add_systems(Update, (spin_cube, sync_bevy_hud).chain())
+        .add_systems(
+            Update,
+            (
+                demo_layout.in_set(CpuiCardSystems::Layout),
+                demo_ui.in_set(CpuiCardSystems::Drive),
+                spin_cube,
+            ),
+        )
         .run();
 }
 
@@ -466,15 +458,15 @@ fn setup_scene(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    // The camera framing keeps the cube in the free area to the right of the
-    // CPUI panel.
+    // The camera frames the cube in the free area to the right of the sidebar.
     commands.spawn((
         Camera3d::default(),
-        Transform::from_xyz(1.7, 1.2, 4.2).looking_at(Vec3::new(1.7, 0.45, 0.0), Vec3::Y),
+        IsDefaultUiCamera,
+        Transform::from_xyz(1.4, 1.2, 4.8).looking_at(Vec3::new(1.7, 0.45, 0.0), Vec3::Y),
     ));
 
     commands.spawn((
-        Mesh3d(meshes.add(Cuboid::new(1.2, 1.2, 1.2))),
+        Mesh3d(meshes.add(Cuboid::new(1.0, 1.0, 1.0))),
         MeshMaterial3d(materials.add(StandardMaterial {
             base_color: Color::srgb(0.22, 0.52, 0.95),
             metallic: 0.2,
@@ -494,52 +486,25 @@ fn setup_scene(
         Transform::from_xyz(4.0, 8.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
-    // A plain Bevy UI node proves both UI stacks coexist.
+    // Bevy text behind the transparent part of the card shows through.
     commands.spawn((
-        HudText,
-        Text::new("Bevy sees count = 0"),
-        TextColor::WHITE,
+        Text::new("Bevy 3D scene behind the CPUI card"),
+        TextFont {
+            font_size: FontSize::Px(18.0),
+            ..default()
+        },
+        TextColor(Color::srgba(0.68, 0.74, 0.86, 0.9)),
         Node {
             position_type: PositionType::Absolute,
-            right: px(16.0),
-            top: px(16.0),
+            right: px(24.0),
+            top: px(20.0),
             ..default()
         },
     ));
-
-    // Clickable Bevy UI control in the transparent part of the overlay. It
-    // proves that unpainted CPUI pixels pass pointer picking through.
-    commands
-        .spawn((
-            Button,
-            Node {
-                position_type: PositionType::Absolute,
-                right: px(16.0),
-                top: px(52.0),
-                padding: UiRect::axes(px(12.0), px(6.0)),
-                ..default()
-            },
-            BackgroundColor(Color::srgb(0.18, 0.20, 0.24)),
-            Pickable::default(),
-        ))
-        .observe(|_: On<Activate>, mut ui: ResMut<CpuiApp<DemoUi>>| {
-            ui.0.last_action = "Bevy button".into();
-        })
-        .with_children(|button| {
-            button.spawn((
-                Text::new("Bevy button"),
-                TextFont::from_font_size(px(13.0)),
-                TextColor::WHITE,
-            ));
-        });
 }
 
-fn spin_cube(
-    time: Res<Time>,
-    ui: Res<CpuiApp<DemoUi>>,
-    mut cubes: Query<&mut Transform, With<Spinner>>,
-) {
-    if !ui.0.spin {
+fn spin_cube(time: Res<Time>, state: Res<DemoUi>, mut cubes: Query<&mut Transform, With<Spinner>>) {
+    if !state.spin {
         return;
     }
     let delta = time.delta_secs();
@@ -549,17 +514,15 @@ fn spin_cube(
     }
 }
 
-/// Reads the same state the CPUI app mutates, from a regular Bevy system.
-fn sync_bevy_hud(ui: Res<CpuiApp<DemoUi>>, mut texts: Query<&mut Text, With<HudText>>) {
-    for mut text in &mut texts {
-        text.0 = format!(
-            "Bevy sees count = {} | last action = {}",
-            ui.0.count,
-            if ui.0.last_action.is_empty() {
-                "none"
-            } else {
-                ui.0.last_action.as_str()
-            }
-        );
-    }
+fn demo_layout(mut layout: ResMut<CpuiCardLayout>, windows: Query<&Window, With<PrimaryWindow>>) {
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    layout.cards = vec![CpuiCardRect::new(0.0, 0.0, window.width(), window.height())];
+}
+
+fn demo_ui(mut cards: CpuiCardContext, mut state: ResMut<DemoUi>) {
+    cards.frame(|ui, frame| {
+        state.draw(ui, frame);
+    });
 }

@@ -1,115 +1,49 @@
-//! Screen-space HUD cards over Bevy content.
+//! HUD cards over a 3D scene, using the card surface.
 //!
-//! The Bevy scene and a Bevy UI button are the main content. CPUI paints only
-//! four small cards; every other pixel stays transparent, so the scene shows
-//! through and clicks/scroll/keys pass to Bevy outside the cards.
+//! Four card rectangles are laid out from the window size; the CPUI backing is
+//! their union, and each card is extracted into its own Bevy texture. Pixels
+//! between the cards stay transparent, so the scene shows through and Bevy
+//! input outside the cards is untouched.
 //!
 //! Run:
-//!
 //! ```text
-//! cargo run --release --example hud_cards
-//! CPUI_IDLE_SKIP=1 cargo run --release --example hud_cards
+//! cargo run --release --features demo --example hud_cards
+//! CPUI_SCALE=0.75 cargo run --release --features demo --example hud_cards
 //! ```
 
-use bevy::prelude::{
-    App, Assets, BackgroundColor, BorderColor, BorderRadius, Camera3d, Color, Commands, Component,
-    Cuboid, DefaultPlugins, DirectionalLight, Mesh, Mesh3d, MeshMaterial3d, Node, On, Pickable,
-    PositionType, PostUpdate, Query, Rect, Res, ResMut, Resource, StandardMaterial, Startup, Text,
-    TextColor, TextFont, Transform, UiRect, Update, Vec2, Vec3, With,
-};
-use bevy::ui::{ComputedNode, UiGlobalTransform, UiSystems, percent, px};
-use bevy::utils::default;
-use bevy::window::{MonitorSelection, Window, WindowMode, WindowPlugin};
-
-use bevy::ui_widgets::{Activate, Button};
+use bevy::prelude::*;
+use bevy::ui::IsDefaultUiCamera;
+use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowResolution};
 use bevy::winit::WinitSettings;
-
-use bevy::app::PluginGroup;
-use bevy::ecs::schedule::IntoScheduleConfigs;
-use bevy_cpui::{CpuiApp, CpuiAppearance, CpuiConfig, CpuiPlugin, CpuiSurface, CpuiSystems, cpui};
+use bevy_cpui::cpui::Place;
+use bevy_cpui::{
+    CpuiCardContext, CpuiCardFrame, CpuiCardLayout, CpuiCardRect, CpuiCardSystems, CpuiCardsConfig,
+    CpuiCardsPlugin,
+};
 
 #[derive(Resource, Default)]
-struct BevyClicks(u32);
-
-#[derive(Component)]
-struct HudText;
-
-#[derive(Component)]
-struct ContentFrame;
-
-struct Hud {
-    dark: bool,
+struct HudState {
     search: String,
     note: String,
     card_clicks: u32,
-    /// Screen-space rect of the Bevy content frame, in logical pixels.
-    content: Rect,
+    cards: Vec<CpuiCardRect>,
 }
 
-impl Default for Hud {
-    fn default() -> Self {
-        Self {
-            dark: true,
-            search: String::new(),
-            note: String::new(),
-            card_clicks: 0,
-            content: Rect::from_corners(Vec2::new(120.0, 80.0), Vec2::new(1160.0, 740.0)),
-        }
-    }
-}
-
-impl cpui::App for Hud {
-    fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
-        let content = self.content;
-        let left = content.min.x;
-        let top = content.min.y;
-        let search_width = (content.width() - 400.0).clamp(260.0, 520.0);
-
-        // Avatar: a painted circle, so it blocks picking.
-        ui.overlay(cpui::Place::At(left + 16.0, top + 16.0))
-            .w(56.0)
-            .h(56.0)
-            .children(|ui| {
-                ui.avatar("A");
-            });
-
-        // Top search card.
-        ui.overlay(cpui::Place::At(left + 88.0, top + 16.0))
-            .w(search_width)
-            .p(6.0)
-            .bg_surface()
-            .rounded(10.0)
-            .children(|ui| {
-                ui.text_input(&mut self.search).placeholder("Search…");
-            });
-
-        // Left card.
-        ui.overlay(cpui::Place::At(left + 16.0, top + 88.0))
-            .w(240.0)
-            .children(|ui| {
-                ui.card().children(|ui| {
-                    ui.heading("Card");
-                    if ui.button("Card action").clicked() {
-                        self.card_clicks += 1;
-                    }
-                    ui.text(format_args!("Card clicks: {}", self.card_clicks))
-                        .muted();
-                    ui.checkbox(&mut self.dark, "Dark HUD");
-                    ui.text_input(&mut self.note).placeholder("Type here…");
-                });
-            });
-
-        // Right card.
-        ui.overlay(cpui::Place::At(content.max.x - 300.0, top + 16.0))
-            .w(284.0)
-            .children(|ui| {
-                ui.card().children(|ui| {
-                    ui.heading("Status");
-                    ui.text("Transparent pixels pass clicks to Bevy.").muted();
-                    ui.text("Only painted cards block picking.").muted();
-                });
-            });
-    }
+fn card_layout(window: Vec2) -> Vec<CpuiCardRect> {
+    let margin = 16.0;
+    let search_width = (window.x - 400.0).clamp(260.0, 520.0);
+    let right_width = 284.0_f32.min(window.x - margin * 2.0);
+    vec![
+        CpuiCardRect::new(margin, margin, 56.0, 56.0),
+        CpuiCardRect::new(margin + 72.0, margin, search_width, 56.0),
+        CpuiCardRect::new(margin, margin + 72.0, 240.0, 220.0),
+        CpuiCardRect::new(
+            (window.x - right_width - margin).max(margin),
+            margin + 72.0,
+            right_width,
+            140.0,
+        ),
+    ]
 }
 
 fn main() {
@@ -122,16 +56,15 @@ fn main() {
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(800);
     let fullscreen = std::env::var("CPUI_FULLSCREEN").is_ok_and(|value| value == "1");
-    let scale = std::env::var("CPUI_SCALE")
-        .ok()
-        .and_then(|value| value.parse::<f32>().ok());
 
     App::new()
+        .insert_resource(ClearColor(Color::srgb(0.04, 0.06, 0.08)))
         .insert_resource(WinitSettings::continuous())
+        .init_resource::<HudState>()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "bevy_cpui - HUD cards".into(),
-                resolution: (width, height).into(),
+                resolution: WindowResolution::new(width, height),
                 mode: if fullscreen {
                     WindowMode::BorderlessFullscreen(MonitorSelection::Primary)
                 } else {
@@ -141,25 +74,22 @@ fn main() {
             }),
             ..default()
         }))
-        .add_plugins(CpuiPlugin::new(
-            Hud::default(),
-            CpuiConfig {
-                surface: CpuiSurface::FullWindow,
-                scale_override: scale,
-                // Hovering a card should not steal application shortcuts;
-                // text fields still get keyboard input through text focus.
-                keyboard_over_pointer: false,
-                ..CpuiConfig::default()
-            },
-        ))
-        .init_resource::<BevyClicks>()
+        .add_plugins(CpuiCardsPlugin::new(CpuiCardsConfig {
+            scale_override: std::env::var("CPUI_SCALE")
+                .ok()
+                .and_then(|value| value.parse().ok()),
+            // Hovering a card must not steal application shortcuts; text fields
+            // still receive keys through text focus.
+            keyboard_over_pointer: false,
+            ..CpuiCardsConfig::default()
+        }))
         .add_systems(Startup, setup_scene)
-        .add_systems(Update, (sync_hud, sync_appearance))
         .add_systems(
-            PostUpdate,
-            track_content
-                .after(UiSystems::Layout)
-                .before(CpuiSystems::Render),
+            Update,
+            (
+                layout_cards.in_set(CpuiCardSystems::Layout),
+                hud_ui.in_set(CpuiCardSystems::Drive),
+            ),
         )
         .run();
 }
@@ -171,6 +101,7 @@ fn setup_scene(
 ) {
     commands.spawn((
         Camera3d::default(),
+        IsDefaultUiCamera,
         Transform::from_xyz(1.7, 1.2, 4.2).looking_at(Vec3::new(1.7, 0.45, 0.0), Vec3::Y),
     ));
 
@@ -194,10 +125,8 @@ fn setup_scene(
         Transform::from_xyz(4.0, 8.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
-    // Border-only Bevy content area. The middle stays transparent for the 3D
-    // scene; CPUI cards float above it.
+    // A decorative frame showing where the free 3D area is.
     commands.spawn((
-        ContentFrame,
         Node {
             position_type: PositionType::Absolute,
             left: px(120.0),
@@ -209,89 +138,89 @@ fn setup_scene(
             ..default()
         },
         BorderColor::all(Color::srgba(0.45, 0.5, 0.65, 0.55)),
-        // The frame is decorative; clicks inside it should reach the scene.
         Pickable::IGNORE,
     ));
-
-    // A Bevy UI button in the transparent middle: clicks here must not be
-    // blocked by the CPUI overlay.
-    commands
-        .spawn((
-            Button,
-            Node {
-                position_type: PositionType::Absolute,
-                left: percent(44.0),
-                top: percent(48.0),
-                padding: UiRect::axes(px(14.0), px(7.0)),
-                border_radius: BorderRadius::all(px(8.0)),
-                ..default()
-            },
-            BackgroundColor(Color::srgb(0.18, 0.20, 0.24)),
-            Pickable::default(),
-        ))
-        .observe(|_: On<Activate>, mut clicks: ResMut<BevyClicks>| {
-            clicks.0 += 1;
-        })
-        .with_children(|button| {
-            button.spawn((
-                Text::new("Bevy content button"),
-                TextFont::from_font_size(px(13.0)),
-                TextColor::WHITE,
-            ));
-        });
-
-    commands.spawn((
-        HudText,
-        Text::new("Bevy content clicks: 0"),
-        TextColor::WHITE,
-        Node {
-            position_type: PositionType::Absolute,
-            left: percent(40.0),
-            bottom: px(20.0),
-            ..default()
-        },
-    ));
 }
 
-fn sync_hud(
-    ui: Res<CpuiApp<Hud>>,
-    clicks: Res<BevyClicks>,
-    mut texts: Query<&mut Text, With<HudText>>,
+fn layout_cards(
+    mut layout: ResMut<CpuiCardLayout>,
+    mut state: ResMut<HudState>,
+    windows: Query<&Window, With<PrimaryWindow>>,
 ) {
-    let value = format!(
-        "Bevy clicks: {}  |  Card clicks: {}",
-        clicks.0, ui.0.card_clicks
-    );
-    for mut text in &mut texts {
-        if text.0 != value {
-            text.0 = value.clone();
-        }
-    }
-}
-
-fn sync_appearance(ui: Res<CpuiApp<Hud>>, mut appearance: ResMut<CpuiAppearance>) {
-    let mode = if ui.0.dark {
-        cpui::Appearance::Dark
-    } else {
-        cpui::Appearance::Light
-    };
-    if appearance.mode != mode {
-        appearance.mode = mode;
-    }
-}
-
-fn track_content(
-    frame: Query<(&ComputedNode, &UiGlobalTransform), With<ContentFrame>>,
-    mut hud: ResMut<CpuiApp<Hud>>,
-) {
-    let Ok((node, transform)) = frame.single() else {
+    let Ok(window) = windows.single() else {
         return;
     };
-    let inverse = node.inverse_scale_factor;
-    let size = node.size() * inverse;
-    let center = transform.translation * inverse;
-    let rect = Rect::from_center_size(center, size);
-    if hud.0.content != rect {
-        hud.0.content = rect;
+    let size = Vec2::new(window.width(), window.height());
+    let cards = card_layout(size);
+    if state.cards != cards {
+        state.cards.clone_from(&cards);
+        layout.cards = cards;
     }
+}
+
+fn hud_ui(mut cards: CpuiCardContext, mut state: ResMut<HudState>) {
+    cards.frame(|ui, frame: CpuiCardFrame| {
+        if state.cards.len() < 4 {
+            return;
+        }
+        let avatar = state.cards[0];
+        let search = state.cards[1];
+        let left = state.cards[2];
+        let right = state.cards[3];
+
+        ui.overlay(Place::At(
+            avatar.x - frame.backing.x,
+            avatar.y - frame.backing.y,
+        ))
+        .w(avatar.w)
+        .h(avatar.h)
+        .children(|ui| {
+            ui.avatar("A");
+        });
+
+        ui.overlay(Place::At(
+            search.x - frame.backing.x,
+            search.y - frame.backing.y,
+        ))
+        .w(search.w)
+        .h(search.h)
+        .bg_surface()
+        .rounded(10.0)
+        .p(6.0)
+        .children(|ui| {
+            ui.text_input(&mut state.search).placeholder("Search…");
+        });
+
+        ui.overlay(Place::At(
+            left.x - frame.backing.x,
+            left.y - frame.backing.y,
+        ))
+        .w(left.w)
+        .h(left.h)
+        .children(|ui| {
+            ui.card().children(|ui| {
+                ui.heading("Card");
+                if ui.button("Card action").clicked() {
+                    state.card_clicks += 1;
+                }
+                ui.text(format!("Card clicks: {}", state.card_clicks))
+                    .muted();
+                ui.text_input(&mut state.note).placeholder("Type here…");
+            });
+        });
+
+        ui.overlay(Place::At(
+            right.x - frame.backing.x,
+            right.y - frame.backing.y,
+        ))
+        .w(right.w)
+        .h(right.h)
+        .children(|ui| {
+            ui.card().children(|ui| {
+                ui.heading("Status");
+                ui.text("Only the painted cards block picking;").muted();
+                ui.text("the scene stays interactive between them.").muted();
+            });
+        });
+    });
 }

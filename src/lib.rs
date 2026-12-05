@@ -1,41 +1,57 @@
-//! Embed [CPUI](https://cpui.io) into [Bevy](https://bevy.org) as a texture panel.
+//! Embed [CPUI](https://cpui.io) into [Bevy](https://bevy.org) as card textures.
 //!
-//! CPUI is an immediate-mode UI framework that rasterizes on the CPU. It exposes a
-//! "host" layer (`Context` + `Input` + `Offscreen` + `Snapshot`) intended for drivers
-//! that own their event loop. This crate uses that layer to render a CPUI [`App`] into
-//! an offscreen buffer every frame, copies the pixels into a Bevy `Image`, and shows
-//! that image in a UI panel.
+//! CPUI is an immediate-mode UI framework that rasterizes on the CPU. One CPUI
+//! context renders into an offscreen backing that covers the union of the visible
+//! cards ([`CpuiCardLayout`]); each card is copied into its own Bevy `Image` and
+//! shown as a normal UI `ImageNode`. A full-screen dialog is just a card covering
+//! the window, placed last for z-order.
 //!
-//! Two surfaces are available through [`CpuiSurface`]:
-//!
-//! - [`CpuiSurface::Panel`] renders an opaque sidebar ([`Offscreen::new`]).
-//! - [`CpuiSurface::FullWindow`] renders a transparent full-window overlay
-//!   ([`Offscreen::new_transparent`]); the scene shows through empty pixels and
-//!   Bevy picking passes through them. This requires `cpui` after the 0.1.3
-//!   release (pinned to upstream `dev` until 0.1.4).
+//! The UI is an ordinary Bevy system driven by [`CpuiCardContext`], so the closure
+//! can borrow the caller's resources directly without a data bridge:
 //!
 //! ```no_run
-//! use bevy::prelude::{App, DefaultPlugins};
-//! use bevy_cpui::{CpuiConfig, CpuiPlugin};
+//! use bevy::prelude::*;
+//! use bevy::ui::IsDefaultUiCamera;
+//! use bevy_cpui::{
+//!     CpuiCardContext, CpuiCardLayout, CpuiCardRect, CpuiCardSystems, CpuiCardsConfig,
+//!     CpuiCardsPlugin,
+//! };
 //!
-//! struct Ui;
+//! fn setup(mut commands: Commands) {
+//!     commands.spawn((Camera2d, IsDefaultUiCamera));
+//! }
 //!
-//! impl cpui::App for Ui {
-//!     fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+//! fn layout(mut cards: ResMut<CpuiCardLayout>) {
+//!     cards.cards = vec![CpuiCardRect::new(24.0, 24.0, 320.0, 200.0)];
+//! }
+//!
+//! fn ui(mut cards: CpuiCardContext) {
+//!     cards.frame(|ui, _frame| {
 //!         ui.heading("Hello from CPUI");
-//!     }
+//!     });
 //! }
 //!
 //! App::new()
 //!     .add_plugins(DefaultPlugins)
-//!     .add_plugins(CpuiPlugin::new(Ui, CpuiConfig::default()))
+//!     .add_plugins(CpuiCardsPlugin::new(CpuiCardsConfig::default()))
+//!     .add_systems(Startup, setup)
+//!     .add_systems(
+//!         Update,
+//!         (
+//!             layout.in_set(CpuiCardSystems::Layout),
+//!             ui.in_set(CpuiCardSystems::Drive),
+//!         ),
+//!     )
 //!     .run();
 //! ```
 //!
-//! [`App`]: cpui::App
-//! [`Offscreen::new`]: cpui::Offscreen::new
-//! [`Offscreen::new_transparent`]: cpui::Offscreen::new_transparent
+//! The earlier flat-surface API ([`CpuiPlugin`], [`CpuiSurface`], [`CpuiApp`]) is
+//! still available for a side panel or a transparent full-window overlay.
+//!
+//! [`CpuiSurface::Panel`]: CpuiSurface::Panel
+//! [`CpuiSurface::FullWindow`]: CpuiSurface::FullWindow
 
+mod cards;
 mod config;
 mod convert;
 mod input;
@@ -44,6 +60,10 @@ mod plugin;
 mod render;
 mod runtime;
 
+pub use cards::{
+    CpuiCardContext, CpuiCardFrame, CpuiCardInputState, CpuiCardLayout, CpuiCardRect,
+    CpuiCardSystems, CpuiCardsConfig, CpuiCardsPlugin,
+};
 pub use config::{CpuiAppearance, CpuiConfig, CpuiDirty, CpuiInputState, CpuiPerf, CpuiSurface};
 pub use plugin::{CpuiPlugin, CpuiSystems};
 pub use runtime::{CpuiApp, CpuiRuntime, CpuiTexture};
