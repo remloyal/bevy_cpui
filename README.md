@@ -373,3 +373,10 @@ Apache-2.0. See the [CPUI repository](https://github.com/DEEIX-AI/cpui).
 - If your 3D camera uses a viewport, UI is laid out to that viewport. Spawn a
   full-window UI camera and mark it `IsDefaultUiCamera` (or set
   `UiTargetCamera` on the overlay root) so the overlay is not clipped.
+- `Cargo.toml` turns Bevy's default features off and enables only what the crate
+  and the examples use: render, core pipeline, PBR, UI, text, picking, winit,
+  the default font, tonemapping LUTs and the system clipboard. Audio, gamepads,
+  glTF, scenes, gizmos and post-processing are off; that drops 88 crates
+  (`cargo tree` goes from 524 to 460).
+- Code imports the Bevy items it uses explicitly; there is no
+  `use bevy::prelude::*`.

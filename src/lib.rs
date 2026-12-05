@@ -15,7 +15,7 @@
 //!   release (pinned to upstream `dev` until 0.1.4).
 //!
 //! ```no_run
-//! use bevy::prelude::*;
+//! use bevy::prelude::{App, DefaultPlugins};
 //! use bevy_cpui::{CpuiConfig, CpuiPlugin};
 //!
 //! struct Ui;

@@ -2,10 +2,14 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use bevy::app::AppExit;
-use bevy::asset::RenderAssetUsages;
+use bevy::asset::{Assets, Handle, RenderAssetUsages};
 use bevy::clipboard::Clipboard;
-use bevy::image::ImageSampler;
-use bevy::prelude::*;
+use bevy::ecs::change_detection::{DetectChanges, DetectChangesMut};
+use bevy::ecs::prelude::{Commands, Entity, Local, Query, Res, ResMut};
+use bevy::image::{Image, ImageSampler};
+use bevy::log::warn;
+use bevy::math::{UVec2, Vec2};
+use bevy::prelude::{ImageNode, NonSendMut, Resource, With};
 use bevy::render::RenderApp;
 use bevy::render::extract_resource::ExtractResource;
 use bevy::render::render_asset::RenderAssets;
@@ -14,7 +18,9 @@ use bevy::render::render_resource::{
 };
 use bevy::render::renderer::RenderQueue;
 use bevy::render::texture::GpuImage;
-use bevy::window::{CursorIcon, PrimaryWindow};
+use bevy::time::{Real, Time};
+use bevy::ui::{Node, percent, px};
+use bevy::window::{CursorIcon, PrimaryWindow, Window};
 
 use crate::config::{CpuiAppearance, CpuiConfig, CpuiDirty, CpuiPerf, CpuiSurface};
 use crate::convert;
@@ -599,7 +605,9 @@ pub(crate) fn render_cpui<A>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        FrameSignals, dirty_bounds, straight_bgra, unpremultiply, write_pixel_rect, write_pixels,
+    };
 
     #[test]
     fn dirty_bounds_is_none_for_identical_frames() {

@@ -16,10 +16,21 @@
 //! cargo run --release --example panel_demo
 //! ```
 
-use bevy::prelude::*;
+use bevy::prelude::{
+    App, Assets, BackgroundColor, Camera3d, Color, Commands, Component, Cuboid, DefaultPlugins,
+    DirectionalLight, Mesh, Mesh3d, MeshMaterial3d, Node, On, Pickable, PositionType, Query, Res,
+    ResMut, StandardMaterial, Startup, Text, TextColor, TextFont, Time, Transform, UiRect, Update,
+    Vec3, With,
+};
+use bevy::ui::px;
+use bevy::utils::default;
+use bevy::window::{MonitorSelection, Window, WindowMode, WindowPlugin};
+
 use bevy::ui_widgets::{Activate, Button};
-use bevy::window::{MonitorSelection, WindowMode};
 use bevy::winit::WinitSettings;
+
+use bevy::app::PluginGroup;
+use bevy::ecs::schedule::IntoScheduleConfigs;
 use bevy_cpui::{CpuiApp, CpuiConfig, CpuiPlugin, CpuiSurface};
 
 #[derive(Component)]

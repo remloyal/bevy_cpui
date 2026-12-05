@@ -4,7 +4,8 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use bevy::prelude::*;
+use bevy::log::info;
+use bevy::prelude::Resource;
 
 /// Where CPUI renders and how the Bevy node displays it.
 #[derive(Clone, Debug)]

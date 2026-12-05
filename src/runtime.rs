@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use bevy::prelude::*;
+use bevy::prelude::{Handle, Image, Resource, Vec2};
 use bevy::window::SystemCursorIcon;
 
 /// The user's CPUI app, stored as a normal Bevy resource.

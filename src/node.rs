@@ -1,4 +1,6 @@
-use bevy::prelude::*;
+use bevy::prelude::{Bundle, Component, Handle, Image, ImageNode, Node, Pickable};
+use bevy::ui::{GlobalZIndex, PositionType, percent, px};
+use bevy::utils::default;
 
 /// Marks the CPUI UI node.
 #[derive(Component)]

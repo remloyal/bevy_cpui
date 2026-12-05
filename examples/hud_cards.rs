@@ -11,11 +11,21 @@
 //! CPUI_IDLE_SKIP=1 cargo run --release --example hud_cards
 //! ```
 
-use bevy::prelude::*;
-use bevy::ui::{ComputedNode, UiGlobalTransform, UiSystems};
+use bevy::prelude::{
+    App, Assets, BackgroundColor, BorderColor, BorderRadius, Camera3d, Color, Commands, Component,
+    Cuboid, DefaultPlugins, DirectionalLight, Mesh, Mesh3d, MeshMaterial3d, Node, On, Pickable,
+    PositionType, PostUpdate, Query, Rect, Res, ResMut, Resource, StandardMaterial, Startup, Text,
+    TextColor, TextFont, Transform, UiRect, Update, Vec2, Vec3, With,
+};
+use bevy::ui::{ComputedNode, UiGlobalTransform, UiSystems, percent, px};
+use bevy::utils::default;
+use bevy::window::{MonitorSelection, Window, WindowMode, WindowPlugin};
+
 use bevy::ui_widgets::{Activate, Button};
-use bevy::window::{MonitorSelection, WindowMode};
 use bevy::winit::WinitSettings;
+
+use bevy::app::PluginGroup;
+use bevy::ecs::schedule::IntoScheduleConfigs;
 use bevy_cpui::{CpuiApp, CpuiAppearance, CpuiConfig, CpuiPlugin, CpuiSurface, CpuiSystems, cpui};
 
 #[derive(Resource, Default)]

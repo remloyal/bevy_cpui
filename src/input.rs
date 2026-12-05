@@ -1,9 +1,11 @@
 use bevy::clipboard::Clipboard;
-use bevy::input::ButtonState;
 use bevy::input::keyboard::{KeyCode, KeyboardInput};
-use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
-use bevy::prelude::*;
-use bevy::window::{Ime, PrimaryWindow};
+use bevy::input::mouse::{AccumulatedMouseScroll, MouseButton, MouseScrollUnit};
+use bevy::input::{ButtonInput, ButtonState};
+use bevy::picking::Pickable;
+use bevy::prelude::{MessageReader, NonSendMut, Query, Res, ResMut, Vec2, With};
+use bevy::time::{Real, Time};
+use bevy::window::{Ime, PrimaryWindow, Window};
 
 use crate::config::{CpuiConfig, CpuiInputState};
 use crate::convert;
@@ -300,8 +302,13 @@ mod tests {
     use std::time::Instant;
 
     use bevy::input::keyboard::Key as LogicalKey;
+    use bevy::prelude::{App, Entity, Handle, PreUpdate};
 
-    use super::*;
+    use super::{
+        AccumulatedMouseScroll, ButtonInput, ButtonState, CpuiConfig, CpuiRuntime, Ime, KeyCode,
+        KeyboardInput, MouseButton, PrimaryWindow, Real, Time, Vec2, Window, convert,
+        forward_input, snapshot_alpha, snapshot_has_alpha,
+    };
 
     fn snapshot() -> cpui::Snapshot {
         cpui::Snapshot {

@@ -2,14 +2,19 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
 use bevy::asset::Assets;
+use bevy::image::Image;
 use bevy::input::InputSystems;
+use bevy::log::error;
+use bevy::math::Vec2;
 use bevy::picking::PickingSystems;
-use bevy::prelude::*;
+use bevy::prelude::{
+    App, IntoScheduleConfigs, Plugin, PostUpdate, PreUpdate, Startup, SystemSet, With, World,
+};
 use bevy::render::Render;
 use bevy::render::RenderApp;
 use bevy::render::RenderSystems;
 use bevy::render::extract_resource::ExtractResourcePlugin;
-use bevy::window::PrimaryWindow;
+use bevy::window::{PrimaryWindow, Window};
 use bevy::winit::{EventLoopProxyWrapper, WinitUserEvent};
 
 use crate::config::{CpuiAppearance, CpuiConfig, CpuiDirty, CpuiInputState, CpuiPerf, CpuiSurface};

@@ -270,7 +270,9 @@ pub(crate) fn cursor_icon(icon: cpui::CursorIcon) -> SystemCursorIcon {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use bevy::input::keyboard::{Key, KeyCode};
+
+    use super::{Modifiers, editing, pastes, repeats, shortcut, types_text};
 
     fn key(logical: Key, physical: KeyCode, modifiers: Modifiers) -> cpui::Shortcut {
         shortcut(&logical, physical, modifiers, false).expect("a key")
