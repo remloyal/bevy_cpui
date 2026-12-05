@@ -1,3 +1,4 @@
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use bevy::app::AppExit;
@@ -28,7 +29,8 @@ pub(crate) struct CpuiPatch {
     pub image: Handle<Image>,
     pub origin: UVec2,
     pub size: UVec2,
-    pub data: Vec<u8>,
+    /// Shared with the render world, so extracting the resource does not copy it.
+    pub data: Arc<[u8]>,
     pub serial: u64,
 }
 
@@ -38,7 +40,7 @@ impl Default for CpuiPatch {
             image: Handle::default(),
             origin: UVec2::ZERO,
             size: UVec2::ZERO,
-            data: Vec::new(),
+            data: Arc::default(),
             serial: 0,
         }
     }
@@ -66,7 +68,7 @@ pub(crate) fn flush_cpui_patch(
     };
     queue.write_texture(
         destination,
-        &patch.data,
+        patch.data.as_ref(),
         TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(patch.size.x * 4),
@@ -107,16 +109,16 @@ pub(crate) fn image_from_snapshot(snapshot: &cpui::Snapshot, transparent: bool) 
 
 fn write_pixels(data: &mut Vec<u8>, pixels: &[u32], transparent: bool) {
     data.clear();
-    data.reserve(pixels.len() * 4);
+    data.resize(pixels.len() * 4, 0);
 
     if transparent {
-        for &pixel in pixels {
+        for (out, &pixel) in data.chunks_exact_mut(4).zip(pixels) {
             let a = (pixel >> 24) & 0xff;
             let r = (pixel >> 16) & 0xff;
             let g = (pixel >> 8) & 0xff;
             let b = pixel & 0xff;
             // Most overlay pixels are either fully transparent (empty) or
-            // fully opaque (widgets); avoid the division in those cases.
+            // fully opaque (widgets); avoid the table lookup in those cases.
             let (r, g, b) = match a {
                 0 => (0, 0, 0),
                 255 => (r, g, b),
@@ -126,17 +128,32 @@ fn write_pixels(data: &mut Vec<u8>, pixels: &[u32], transparent: bool) {
                     unpremultiply(b, a),
                 ),
             };
-            data.extend_from_slice(&[b as u8, g as u8, r as u8, a as u8]);
+            out.copy_from_slice(&[b as u8, g as u8, r as u8, a as u8]);
         }
     } else {
-        for &pixel in pixels {
-            data.extend_from_slice(&(pixel | 0xFF00_0000).to_le_bytes());
+        for (out, &pixel) in data.chunks_exact_mut(4).zip(pixels) {
+            out.copy_from_slice(&(pixel | 0xFF00_0000).to_le_bytes());
         }
     }
 }
 
+/// `channel * 255 / alpha`, rounded, for every alpha a premultiplied pixel can have.
+///
+/// Recovering straight alpha divides per channel; a table replaces those divisions with a
+/// 64 KiB lookup, which matters when a dialog scrim makes the whole window semi-transparent.
+static UNPREMULTIPLY: LazyLock<[[u8; 256]; 256]> = LazyLock::new(|| {
+    let mut table = [[0u8; 256]; 256];
+    for alpha in 1..=255u32 {
+        for channel in 0..=255u32 {
+            let straight = (channel * 255 + alpha / 2) / alpha;
+            table[alpha as usize][channel as usize] = straight.min(255) as u8;
+        }
+    }
+    table
+});
+
 fn unpremultiply(channel: u32, alpha: u32) -> u32 {
-    ((channel * 255 + alpha / 2) / alpha).min(255)
+    u32::from(UNPREMULTIPLY[alpha as usize][channel as usize])
 }
 
 /// Converts one premultiplied `0xAARRGGBB` pixel to straight-alpha BGRA.
@@ -176,6 +193,9 @@ fn write_pixel_rect(
         }
     }
 }
+
+/// Above this share of the window, rewriting the whole image beats a patch.
+const FULL_UPDATE_PERCENT: u64 = 60;
 
 /// Bounding box of differing pixels, in physical pixels, inclusive.
 fn dirty_bounds(prev: &[u32], next: &[u32], width: u32) -> Option<(u32, u32, u32, u32)> {
@@ -312,7 +332,7 @@ pub(crate) fn render_cpui<A>(
             runtime.transparent = true;
             runtime.last_pixels = last_pixels;
             patch.size = UVec2::ZERO;
-            patch.data.clear();
+            patch.data = Arc::default();
             commands.insert_resource(CpuiTexture(handle));
 
             (output, frame_time, true)
@@ -364,7 +384,7 @@ pub(crate) fn render_cpui<A>(
             runtime.transparent = false;
             runtime.last_pixels.clear();
             patch.size = UVec2::ZERO;
-            patch.data.clear();
+            patch.data = Arc::default();
             commands.insert_resource(CpuiTexture(handle));
 
             (output, frame_time, true)
@@ -427,7 +447,10 @@ pub(crate) fn render_cpui<A>(
                         image.texture_descriptor.size.height,
                     )
                 });
-                if bbox_area * 2 >= full_area {
+                // A patch costs more per pixel than a full rewrite (it also mirrors the
+                // image and shares its buffer), so past a share of the window the full
+                // path wins; at 2K the two meet around 60%.
+                if bbox_area * 100 >= full_area * FULL_UPDATE_PERCENT {
                     // A large change is cheaper as a normal full-image update:
                     // it avoids the patch buffer and the extra copies. Bevy
                     // re-uploads the whole texture, which is what this case
@@ -444,7 +467,7 @@ pub(crate) fn render_cpui<A>(
                         }
                     }
                     patch.serial = 0;
-                    patch.data.clear();
+                    patch.data = Arc::default();
                 } else if actual == Some(expected) {
                     let (x0, y0, x1, y1) = rect;
                     let width = (x1 - x0 + 1) as usize;
@@ -496,8 +519,7 @@ pub(crate) fn render_cpui<A>(
                     patch.image = runtime.image.clone();
                     patch.origin = UVec2::new(x0, y0);
                     patch.size = UVec2::new(x1 - x0 + 1, y1 - y0 + 1);
-                    patch.data.clear();
-                    patch.data.extend_from_slice(&runtime.patch_data);
+                    patch.data = Arc::from(runtime.patch_data.as_slice());
                     patch.serial = patch.serial.wrapping_add(1).max(1);
                 } else {
                     warn!("cpui: transparent snapshot size changed; waiting for resize");
@@ -647,6 +669,21 @@ mod tests {
         // Pixels outside the patch stay untouched.
         assert_eq!(&data[0..4], &[0, 0, 0, 0]);
         assert_eq!(&data[16..20], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_unpremultiply_table_matches_the_division() {
+        for alpha in 1..=255u32 {
+            for channel in 0..=255u32 {
+                let expected = ((channel * 255 + alpha / 2) / alpha).min(255);
+                assert_eq!(
+                    unpremultiply(channel, alpha),
+                    expected,
+                    "alpha={alpha} channel={channel}"
+                );
+            }
+        }
+        assert_eq!(unpremultiply(128, 0), 0);
     }
 
     #[test]

@@ -335,7 +335,7 @@ full-window mode uses a 1280×800 logical surface (1600×1000 physical).
 |---|---|---|
 | CPUI frame, idle | ~0.08 ms | ~0.06–0.09 ms (unchanged frame skips raster) |
 | CPUI frame, interacting | ~0.08 ms | ~0.2 ms for a small change; ~6–12 ms for a full-window change (dialog scrim) |
-| Copy/unpremultiply per dirty frame | ~0.36 ms | ~0.2–0.9 ms small patch; ~8 ms full-window |
+| Copy/unpremultiply per dirty frame | ~0.36 ms | ~0.2–0.7 ms small patch; ~3 ms full-window (1600×1000), ~8 ms at 2K |
 | Texture upload, idle | 0 B | 0 B (zero damaged, host skips the diff) |
 | Texture upload, dirty | ~2.1 MB | 0.05–0.3 MB small patches; up to ~6.1 MB full-window |
 | Damaged area reported | actual area | declared change area; whole frame on theme/size changes, 0 when unchanged |
