@@ -24,16 +24,20 @@ Two surface modes are available:
 ## Run
 
 ```text
-cargo run --release --example panel_demo
+cargo run --release --features demo --example panel_demo
 
 # opaque sidebar mode
-CPUI_PANEL=1 cargo run --release --example panel_demo
+CPUI_PANEL=1 cargo run --release --features demo --example panel_demo
 
 # HUD cards over Bevy content
-cargo run --release --example hud_cards
-CPUI_IDLE_SKIP=1 cargo run --release --example hud_cards
-CPUI_WIDTH=2048 CPUI_HEIGHT=1152 CPUI_SCALE=0.75 cargo run --release --example hud_cards
+cargo run --release --features demo --example hud_cards
+CPUI_IDLE_SKIP=1 cargo run --release --features demo --example hud_cards
+CPUI_WIDTH=2048 CPUI_HEIGHT=1152 CPUI_SCALE=0.75 cargo run --release --features demo --example hud_cards
 ```
+
+The examples need the `demo` feature: it adds the 3D scene, Bevy UI widgets and
+text, and the default font. A host that only embeds the plugin does not pay for
+them.
 
 `CPUI_IDLE_SKIP=1` stops calling `Context::frame` while CPUI is settled.
 `CPUI_SCALE` sets `scale_override`; `CPUI_WIDTH`/`CPUI_HEIGHT` set the window
@@ -373,10 +377,12 @@ Apache-2.0. See the [CPUI repository](https://github.com/DEEIX-AI/cpui).
 - If your 3D camera uses a viewport, UI is laid out to that viewport. Spawn a
   full-window UI camera and mark it `IsDefaultUiCamera` (or set
   `UiTargetCamera` on the overlay root) so the overlay is not clipped.
-- `Cargo.toml` turns Bevy's default features off and enables only what the crate
-  and the examples use: render, core pipeline, PBR, UI, text, picking, winit,
-  the default font, tonemapping LUTs and the system clipboard. Audio, gamepads,
-  glTF, scenes, gizmos and post-processing are off; that drops 88 crates
-  (`cargo tree` goes from 524 to 460).
+- `Cargo.toml` turns Bevy's default features off. The crate enables only what it
+  uses itself: asset, image, render, window, winit, UI, picking, log and the
+  system clipboard. The `demo` feature adds what the examples need (core
+  pipeline, PBR, tonemapping LUTs with their zstd backend, UI render, text, UI
+  widgets, the default font, UI picking). Audio, gamepads, glTF, scenes, gizmos
+  and post-processing are off: `cargo tree` goes from 524 crates to 444 for the
+  library and 463 with `demo`.
 - Code imports the Bevy items it uses explicitly; there is no
   `use bevy::prelude::*`.

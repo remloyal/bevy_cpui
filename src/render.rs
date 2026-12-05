@@ -118,7 +118,8 @@ fn write_pixels(data: &mut Vec<u8>, pixels: &[u32], transparent: bool) {
     data.resize(pixels.len() * 4, 0);
 
     if transparent {
-        for (out, &pixel) in data.chunks_exact_mut(4).zip(pixels) {
+        let (out, _) = data.as_chunks_mut::<4>();
+        for (out, &pixel) in out.iter_mut().zip(pixels) {
             let a = (pixel >> 24) & 0xff;
             let r = (pixel >> 16) & 0xff;
             let g = (pixel >> 8) & 0xff;
@@ -137,7 +138,8 @@ fn write_pixels(data: &mut Vec<u8>, pixels: &[u32], transparent: bool) {
             out.copy_from_slice(&[b as u8, g as u8, r as u8, a as u8]);
         }
     } else {
-        for (out, &pixel) in data.chunks_exact_mut(4).zip(pixels) {
+        let (out, _) = data.as_chunks_mut::<4>();
+        for (out, &pixel) in out.iter_mut().zip(pixels) {
             out.copy_from_slice(&(pixel | 0xFF00_0000).to_le_bytes());
         }
     }
