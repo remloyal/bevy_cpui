@@ -18,7 +18,7 @@ Two surface modes are available:
 ![CPUI transparent overlay over a Bevy scene](docs/panel_demo.png)
 
 > Status: prototype. Transparent offscreen support needs CPUI after the 0.1.3
-> release; `Cargo.toml` pins upstream `dev` at `fc28825` until 0.1.4 is
+> release; `Cargo.toml` pins upstream `dev` at `5784793` until 0.1.4 is
 > published.
 
 ## Run
@@ -227,12 +227,13 @@ Panel mode:
 
 FullWindow mode:
 
-- `Offscreen::new_transparent` keeps a transparent `Snapshot`. On a transparent
-  target the renderer paints the frame on black and on white and recovers
-  **premultiplied** alpha from the difference.
+- `Offscreen::new_transparent` keeps a transparent `Snapshot`. The canvas keeps
+  per-pixel alpha, so a frame is drawn once into it and `Snapshot` returns
+  **premultiplied** alpha.
 - When the paints, theme and size are unchanged CPUI keeps the previous image,
-  reports `damaged == 0` and skips rasterization. Changed frames still rasterize
-  the whole frame twice (black + white) on upstream `dev`.
+  reports `damaged == 0` and skips rasterization. A changed frame redraws only
+  the declared damage, on the same path as opaque frames; theme, size and scale
+  changes redraw the whole frame once.
 - The plugin unpremultiplies to straight alpha in BGRA, uploads it, and displays
   a full-window `ImageNode`. Transparent pixels let the 3D scene and Bevy HUD
   show through; the CPUI dialog scrim dims them.
@@ -254,15 +255,16 @@ Shared:
 
 Transparent offscreen targets were merged upstream in
 [DEEIX-AI/cpui PR #121](https://github.com/DEEIX-AI/cpui/pull/121), after the
-0.1.3 release; upstream `dev` also has
+0.1.3 release. [PR #175](https://github.com/DEEIX-AI/cpui/pull/175) made their
+frames single-pass and damage-planned, and upstream `dev` also has
 [#133](https://github.com/DEEIX-AI/cpui/pull/133) (frameless, transparent and
 click-through native windows, which this crate does not use). `Cargo.toml`
 keeps `cpui = "=0.1.3"` and patches both CPUI crates to upstream `dev`:
 
 ```toml
 [patch.crates-io]
-cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "fc2882525c03a3e2dd074a6170295111b9384f9b" }
-cpui-render = { git = "https://github.com/DEEIX-AI/cpui", rev = "fc2882525c03a3e2dd074a6170295111b9384f9b" }
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "5784793034206a5877dea7e53e3320edc92971a7" }
+cpui-render = { git = "https://github.com/DEEIX-AI/cpui", rev = "5784793034206a5877dea7e53e3320edc92971a7" }
 ```
 
 The rev is a full commit SHA on purpose: `dev` keeps moving. Once CPUI 0.1.4 is
@@ -276,8 +278,8 @@ used here (`Offscreen::new_transparent`, `Context::frame`, `Snapshot`,
 |---|---|---|
 | Rendering | egui tessellates, Bevy draws meshes on the GPU | CPUI rasterizes on the CPU, Bevy uploads a texture |
 | GPU cost | UI vertices every frame | one textured quad |
-| CPU cost | low | panel: ~0.08 ms/frame; overlay: ~0.1 ms idle, ~6 ms when redrawn at 1600×1000 |
-| Bandwidth | small vertex buffers | panel: ~2.1 MB/dirty frame; overlay: up to ~6.1 MB per full-window redraw |
+| CPU cost | low | panel: ~0.08 ms/frame; overlay: ~0.1 ms idle, ~0.2 ms per small change, ~6 ms per full-window redraw |
+| Bandwidth | small vertex buffers | panel: ~2.1 MB/dirty frame; overlay: ~0.05–0.3 MB small patches, up to ~6.1 MB full-window |
 | Idle | UI paint still runs | upstream skips raster and the host skips upload when unchanged |
 | Alpha / overlay | transparent | transparent full-window with upstream CPUI |
 | Maturity | mature | CPUI 0.1.3, young API |
@@ -332,21 +334,21 @@ full-window mode uses a 1280×800 logical surface (1600×1000 physical).
 | Metric | Panel | FullWindow |
 |---|---|---|
 | CPUI frame, idle | ~0.08 ms | ~0.06–0.09 ms (unchanged frame skips raster) |
-| CPUI frame, interacting | ~0.08 ms | ~5.8–6.1 ms per changed frame |
-| Copy/unpremultiply per dirty frame | ~0.36 ms | ~0.7 ms small patch; ~7–10 ms full-window |
+| CPUI frame, interacting | ~0.08 ms | ~0.2 ms for a small change; ~6–12 ms for a full-window change (dialog scrim) |
+| Copy/unpremultiply per dirty frame | ~0.36 ms | ~0.2–0.9 ms small patch; ~8 ms full-window |
 | Texture upload, idle | 0 B | 0 B (zero damaged, host skips the diff) |
-| Texture upload, dirty | ~2.1 MB | up to ~6.1 MB; small patches while hovering |
+| Texture upload, dirty | ~2.1 MB | 0.05–0.3 MB small patches; up to ~6.1 MB full-window |
 | Damaged area reported | actual area | declared change area; whole frame on theme/size changes, 0 when unchanged |
 
-At 2K (2560×1440 logical) a changed full-window frame costs ~11.5 ms at native
-scale and ~4.3 ms with `CPUI_SCALE=0.75`; idle stays at ~0.06 ms and uploads
-nothing. A small widget change still rasterizes the whole frame but uploads only
-its bounding box.
+On a 20-card 2K surface (2560×1440), a small change (one button hover) takes
+~0.2 ms, one changed label 1.3–2.5 ms, and a full theme change 1.9–3.6 ms at
+`CPUI_SCALE=0.75`–1; idle stays at ~0.07 ms and uploads nothing. Larger UIs are
+bounded by CPUI's UI build/layout pass rather than by rasterization, so
+virtualize long lists with `ui.list` instead of relying on damage tracking.
 
-The transparent path only rasterizes when something changed; unchanged frames
-keep the previous image and report zero damage. Changed frames still rasterize
-twice (black + white), so cap the CPUI update rate or lower `scale_override` for
-production. A 4K full-window overlay is not practical with this CPU path.
+The transparent path redraws only what changed, once; unchanged frames keep the
+previous image and report zero damage. A 4K full-window overlay is still not
+practical with this CPU path.
 
 Other numbers: first release build ~10 min (Bevy), incremental ~20 s, release
 example ~87 MB. `winit` is not duplicated; `accesskit` is duplicated
