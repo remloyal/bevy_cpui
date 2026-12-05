@@ -29,10 +29,13 @@ struct HudState {
     cards: Vec<CpuiCardRect>,
 }
 
+#[derive(Component)]
+struct Spinner;
+
 fn card_layout(window: Vec2) -> Vec<CpuiCardRect> {
     let margin = 16.0;
     let search_width = (window.x - 400.0).clamp(260.0, 520.0);
-    let right_width = 284.0_f32.min(window.x - margin * 2.0);
+    let right_width = 284.0_f32.min((window.x - margin * 2.0).max(1.0));
     vec![
         CpuiCardRect::new(margin, margin, 56.0, 56.0),
         CpuiCardRect::new(margin + 72.0, margin, search_width, 56.0),
@@ -89,6 +92,7 @@ fn main() {
             (
                 layout_cards.in_set(CpuiCardSystems::Layout),
                 hud_ui.in_set(CpuiCardSystems::Drive),
+                spin_cube,
             ),
         )
         .run();
@@ -114,6 +118,7 @@ fn setup_scene(
             ..default()
         })),
         Transform::from_xyz(1.7, 0.45, 0.0),
+        Spinner,
     ));
 
     commands.spawn((
@@ -140,6 +145,14 @@ fn setup_scene(
         BorderColor::all(Color::srgba(0.45, 0.5, 0.65, 0.55)),
         Pickable::IGNORE,
     ));
+}
+
+fn spin_cube(time: Res<Time>, mut cubes: Query<&mut Transform, With<Spinner>>) {
+    let delta = time.delta_secs();
+    for mut transform in &mut cubes {
+        transform.rotate_y(delta * 0.6);
+        transform.rotate_x(delta * 0.25);
+    }
 }
 
 fn layout_cards(

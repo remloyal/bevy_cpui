@@ -35,7 +35,7 @@ through the card's transparent pixels.
   bridge.
 - Lazy CPUI context and card textures: created when the first card appears and
   dropped with the last one.
-- Per-card change detection; unchanged cards are not copied or uploaded.
+- Per-card change detection; unchanged cards are compared but not uploaded.
 - Keyboard, IME, clipboard, scroll and cursor forwarding with an explicit input
   policy for HUDs.
 
@@ -48,7 +48,7 @@ cargo run --release --features demo --example card_backing
 CPUI_CARD_AUTOSTART=1 cargo run --release --features demo --example card_backing
 ```
 
-The examples need the `demo` feature: it adds the 3D scene, Bevy UI widgets and
+The examples need the `demo` feature: it adds the Bevy 2D/3D scene pieces,
 text, and the default font. A host that only embeds the plugin does not pay for
 them.
 
@@ -147,12 +147,18 @@ size or effective scale changes. Cards are Bevy UI nodes with
   candidate window is placed from CPUI's `ime_area` plus the backing origin.
   Preedit and commit text are forwarded.
 - CPUI cursor icon requests (text, pointer, resize, grab, ...) are applied while
-  the pointer is over a card; leaving the cards restores the default cursor.
+  the pointer is over a card; leaving the cards restores the previous cursor.
 
 `CpuiCardInputState` reports `pointer_over_card`, `text_focus` and `modal` so
-Bevy systems can gate their own input. `modal` is true when a card covers the
-window (a full-screen dialog). Pointer input outside the cards is untouched by
-the plugin.
+Bevy systems can gate their own input. `modal` is true whenever any card covers
+the window (a full-window card, including a permanent editor card). Pointer
+input outside the cards is untouched by the plugin.
+
+The cards are clipped to their own rectangles. Tooltips, menus, selects and
+shadows that escape a card are not visible unless a card covers that area; use
+a full-window card for overlays that must cross cards. When cards overlap, only
+the topmost window-sized card is displayed; if a full-window card is present,
+the cards below it are hidden so their pixels are not blended twice.
 
 ## Change detection
 
@@ -176,12 +182,26 @@ bounding-box upload.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `margin` | `12.0` | Space around the card union. |
+| `margin` | `12.0` | Backing padding around the card union; the card images still crop to their own rectangles. |
 | `dense_threshold` | `0.6` | Above this share of the window, use the full window as the backing. |
 | `scale_override` | `None` | Render at this scale instead of the window scale factor. |
 | `theme` | dark | CPUI theme used when the context is created. |
 | `z_index` | `10` | Base z-index of the card nodes. |
+| `pickable` | `true` | Block Bevy picking over each whole card rectangle. |
 | `keyboard_over_pointer` | `true` | Forward keys while hovering, not only on text focus. |
+
+`CpuiCardTarget` selects a non-primary window and an explicit UI camera:
+
+```rust
+commands.insert_resource(CpuiCardTarget {
+    window: editor_window,
+    camera: Some(editor_ui_camera),
+});
+```
+
+Without it the plugin uses the primary window and Bevy's default UI camera.
+Insert the resource after the target entities exist; changing its camera updates
+the card nodes without rebuilding the CPUI context.
 
 ## Examples
 
@@ -189,13 +209,14 @@ bounding-box upload.
 
 A full-window card with a component gallery, over a rotating Bevy cube. The
 sidebar is opaque; the 3D scene and the Bevy label show through the rest of the
-card. The alert dialog is a full-window card and its scrim covers the window.
+card. The CPUI alert dialog is drawn inside that card and its scrim covers the
+window.
 
 ### hud_cards
 
 Four HUD cards over a rotating 3D cube: avatar, search field, a card with a
 button and a text field, and a status card. The cards stay transparent between
-them, the scene remains interactive, and `keyboard_over_pointer: false` keeps
+them, the scene stays visible, and `keyboard_over_pointer: false` keeps
 application shortcuts working while hovering. Text fields still receive typing
 and IME.
 
@@ -225,6 +246,15 @@ bounding-box upload.
   production 4K editor.
 - Card updates are per card, not per changed rectangle. A full-window card is
   scanned and uploaded in full when it changes.
+- A card/window/scale/config change rebuilds the CPUI context and card textures;
+  open menus, focus, scroll and transient UI state are lost during the rebuild.
+- Card picking covers the whole rectangle; there is no per-pixel alpha hit test.
+  Set `CpuiCardsConfig::pickable = false` when another layer should receive the
+  pointer.
+- The card target does not install a CPUI waker; use `WinitSettings::continuous`
+  for tooltips/transitions in a low-power or reactive window.
+- No custom font configuration for transparent card targets; CPUI uses the
+  platform fonts.
 - No multiple CPUI windows, file drag-and-drop, file dialogs or accessibility
   tree.
 - Clipboard images are not supported; text is.
@@ -235,7 +265,7 @@ bounding-box upload.
 |---|---|---|
 | Rendering | egui tessellates, Bevy draws meshes on the GPU | CPUI rasterizes on the CPU, Bevy uploads textures |
 | GPU cost | UI vertices every frame | one textured quad per card |
-| CPU cost | low | bounded by CPUI build/layout/raster; unchanged cards are not copied |
+| CPU cost | low | bounded by CPUI build/layout/raster; unchanged cards are not uploaded |
 | Bandwidth | small vertex buffers | a changed card is copied in full; unchanged cards upload nothing |
 | Idle | UI paint still runs | CPUI skips unchanged raster; the host skips unchanged cards |
 | Alpha / overlay | transparent | per-card straight alpha; cards can float over a 3D scene |
@@ -254,28 +284,28 @@ CPUI fits tool-style sidebars, inspectors and HUD cards. It is not a fit for
 - `MouseButton::Right` (not `Secondary`).
 - `Commands` has no `insert_non_send_resource`; the card plugin creates its
   CPUI runtime from an exclusive `Sync` system with `World::insert_non_send`.
-- If your 3D camera uses a viewport, UI is laid out to that viewport. Spawn a
-  full-window UI camera and mark it `IsDefaultUiCamera` (or set
-  `UiTargetCamera` on the card nodes) so the cards are not clipped.
+- If your 3D camera uses a viewport, UI is laid out to that viewport. Use
+  `CpuiCardTarget { window, camera: Some(ui_camera) }` when the cards should
+  render into a non-primary window or a specific UI camera.
 - `Cargo.toml` turns Bevy's default features off. The crate enables only what it
   uses itself: asset, image, render, window, winit, UI, picking, log and the
   system clipboard. The `demo` feature adds what the examples need (core
-  pipeline, PBR, tonemapping LUTs with their zstd backend, UI render, text, UI
-  widgets, the default font, UI picking). Audio, gamepads, glTF, scenes, gizmos
-  and post-processing are off.
-- Code imports the Bevy items it uses explicitly; there is no
-  `use bevy::prelude::*` in the library.
+  pipeline, PBR, 2D sprites, tonemapping LUTs with their zstd backend, UI
+  render, text, the default font, UI picking). Audio, gamepads, glTF, scenes,
+  gizmos and post-processing are off.
+- The library imports the Bevy items it uses explicitly; `cards.rs` uses the
+  Bevy prelude for its UI and window types.
 
 ## CPUI dependency
 
-CPUI is used unmodified. `Cargo.toml` pins upstream `dev` at `5784793`
-(transparent offscreen targets plus single-pass, damage-planned frames) until
-the changes are released:
+CPUI is used unmodified. `Cargo.toml` pins the latest `remloyal/cpui` `dev`
+commit `6a03c16` (transparent offscreen targets, single-pass damage-planned
+frames, HarfRust/Skrifa text):
 
 ```toml
 [patch.crates-io]
-cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "5784793034206a5877dea7e53e3320edc92971a7" }
-cpui-render = { git = "https://github.com/DEEIX-AI/cpui", rev = "5784793034206a5877dea7e53e3320edc92971a7" }
+cpui = { git = "https://github.com/remloyal/cpui", rev = "6a03c16ad4c0b7d15b7a77f7f51cd142df578e93" }
+cpui-render = { git = "https://github.com/remloyal/cpui", rev = "6a03c16ad4c0b7d15b7a77f7f51cd142df578e93" }
 ```
 
 Transparent offscreen targets were merged upstream in

@@ -29,6 +29,10 @@
 //!
 //! The CPUI context is created on the first card and dropped when the last card
 //! disappears; card textures live in `Assets<Image>`.
+//!
+//! Each card is clipped to its own rectangle. Overlays that must cross cards
+//! (menus, tooltips, dialogs) need a full-window card. [`CpuiCardTarget`]
+//! selects a non-primary window and/or an explicit UI camera.
 
 use bevy::asset::RenderAssetUsages;
 use bevy::clipboard::{Clipboard, ClipboardRead};
@@ -37,11 +41,12 @@ use bevy::image::{Image, ImageSampler};
 use bevy::input::ButtonState;
 use bevy::input::keyboard::{KeyCode, KeyboardInput};
 use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::log::warn;
 use bevy::picking::Pickable;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use bevy::ui::GlobalZIndex;
 use bevy::ui::widget::NodeImageMode;
+use bevy::ui::{GlobalZIndex, UiTargetCamera};
 use bevy::window::{CursorIcon, Ime, PrimaryWindow, SystemCursorIcon};
 
 use crate::convert;
@@ -85,6 +90,11 @@ pub struct CpuiCardsConfig {
     pub theme: cpui::Theme,
     /// Base z-index of the card nodes; cards later in the list are above.
     pub z_index: i32,
+    /// Block Bevy picking over the whole card rectangle.
+    ///
+    /// Set this to `false` for cards that should pass picking through their
+    /// transparent pixels or let another UI layer handle the pointer.
+    pub pickable: bool,
     /// Forward keyboard input while the pointer is over a card.
     ///
     /// Disable this for HUD cards so hovering does not steal application
@@ -100,9 +110,23 @@ impl Default for CpuiCardsConfig {
             scale_override: None,
             theme: cpui::Theme::dark(),
             z_index: 10,
+            pickable: true,
             keyboard_over_pointer: true,
         }
     }
+}
+
+/// Selects the Bevy window and UI camera used by the card surface.
+///
+/// Insert this resource when the editor does not render into the primary
+/// window, or when its UI camera is not the default UI camera. Without it the
+/// plugin uses the primary window and Bevy's default UI camera.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct CpuiCardTarget {
+    /// The window whose size, pointer and IME drive the cards.
+    pub window: Entity,
+    /// The UI camera for the card nodes; `None` uses the default UI camera.
+    pub camera: Option<Entity>,
 }
 
 /// The cards the surface shows this frame, in window coordinates and draw
@@ -119,7 +143,8 @@ pub struct CpuiCardInputState {
     pub pointer_over_card: bool,
     /// CPUI has text focus.
     pub text_focus: bool,
-    /// A card covers the whole window (a modal dialog or scrim).
+    /// A card covers the whole window (a modal dialog or a permanent
+    /// full-window card).
     pub modal: bool,
 }
 
@@ -142,8 +167,10 @@ pub struct CpuiCardContext<'w, 's> {
     layout: Res<'w, CpuiCardLayout>,
     input: ResMut<'w, CpuiCardInputState>,
     config: Res<'w, CpuiCardsConfig>,
+    target: Option<Res<'w, CpuiCardTarget>>,
     commands: Commands<'w, 's>,
-    windows: Query<'w, 's, (Entity, &'static mut Window), With<PrimaryWindow>>,
+    windows: Query<'w, 's, (Entity, &'static mut Window, Option<&'static CursorIcon>)>,
+    primary: Query<'w, 's, Entity, With<PrimaryWindow>>,
     mouse: Res<'w, ButtonInput<MouseButton>>,
     keys: Res<'w, ButtonInput<KeyCode>>,
     scroll: Res<'w, AccumulatedMouseScroll>,
@@ -194,6 +221,14 @@ impl cpui::App for ScopedApp {
     }
 }
 
+fn drain_input(
+    keyboard: &mut MessageReader<'_, '_, KeyboardInput>,
+    ime: &mut MessageReader<'_, '_, Ime>,
+) {
+    for _ in keyboard.read() {}
+    for _ in ime.read() {}
+}
+
 impl CpuiCardContext<'_, '_> {
     /// Draws one CPUI frame for the current card layout.
     ///
@@ -206,8 +241,10 @@ impl CpuiCardContext<'_, '_> {
             layout,
             input,
             config,
+            target,
             commands,
             windows,
+            primary,
             mouse,
             keys,
             scroll,
@@ -217,17 +254,42 @@ impl CpuiCardContext<'_, '_> {
             images,
         } = self;
         let Some(runtime) = runtime.as_deref_mut() else {
+            drain_input(keyboard, ime);
             input.pointer_over_card = false;
             input.text_focus = false;
             input.modal = false;
             return;
         };
-        let Ok((window_entity, mut window)) = windows.single_mut() else {
+        let window_entity = target
+            .as_ref()
+            .map(|target| target.window)
+            .filter(|entity| windows.get(*entity).is_ok())
+            .or_else(|| {
+                primary
+                    .single()
+                    .ok()
+                    .filter(|entity| windows.get(*entity).is_ok())
+            });
+        let Some(window_entity) = window_entity else {
+            drain_input(keyboard, ime);
             input.pointer_over_card = false;
             input.text_focus = false;
             input.modal = false;
             return;
         };
+        let Ok((_, mut window, existing_cursor)) = windows.get_mut(window_entity) else {
+            drain_input(keyboard, ime);
+            input.pointer_over_card = false;
+            input.text_focus = false;
+            input.modal = false;
+            return;
+        };
+        let existing_cursor = existing_cursor.cloned();
+        let window_size = Vec2::new(window.width(), window.height());
+        let modal = layout
+            .cards
+            .iter()
+            .any(|card| card.covers_window(window_size));
         let cursor = window.cursor_position();
         let pointer_over =
             cursor.is_some_and(|point| layout.cards.iter().any(|card| card.contains(point)));
@@ -238,14 +300,28 @@ impl CpuiCardContext<'_, '_> {
                 && point.x < runtime.backing.w
                 && point.y < runtime.backing.h
         });
+        if inside && let Some(point) = local {
+            runtime.last_pointer = Some((point.x, point.y));
+        }
 
+        let left = MouseButton::Left;
+        let was_down = runtime.primary_down;
+        let press = pointer_over && mouse.just_pressed(left);
+        let held = mouse.pressed(left);
+        let ended = was_down && !held;
+        let release = (mouse.just_released(left) || ended) && (pointer_over || was_down);
         let mut cpui_input = cpui::Input::default();
-        cpui_input.pointer = local.filter(|_| inside).map(|point| (point.x, point.y));
-        cpui_input.down = inside && mouse.pressed(MouseButton::Left);
-        cpui_input.pressed = inside && mouse.just_pressed(MouseButton::Left);
-        cpui_input.released =
-            mouse.just_released(MouseButton::Left) && (inside || runtime.primary_down);
-        cpui_input.secondary = inside && mouse.just_pressed(MouseButton::Right);
+        cpui_input.pointer = if inside {
+            local.map(|point| (point.x, point.y))
+        } else if was_down {
+            runtime.last_pointer
+        } else {
+            None
+        };
+        cpui_input.pressed = press;
+        cpui_input.down = held && (pointer_over || was_down) || press;
+        cpui_input.released = release;
+        cpui_input.secondary = pointer_over && mouse.just_pressed(MouseButton::Right);
 
         // A fast click can report press and release in one update; CPUI needs a
         // held frame to see the click, so defer the release by one frame.
@@ -255,9 +331,15 @@ impl CpuiCardContext<'_, '_> {
             runtime.pending_release = true;
         } else if runtime.pending_release {
             cpui_input.released = true;
+            cpui_input.down = false;
             runtime.pending_release = false;
         }
-        runtime.primary_down = cpui_input.down;
+        if cpui_input.pressed {
+            runtime.primary_down = true;
+        }
+        if cpui_input.released || (!held && !press && !runtime.pending_release) {
+            runtime.primary_down = false;
+        }
 
         if inside && pointer_over {
             let pixels = match scroll.unit {
@@ -278,19 +360,23 @@ impl CpuiCardContext<'_, '_> {
         cpui_input.command = modifiers.command(convert::APPLE);
 
         // A fast clipboard read may finish later.
-        if let Some(mut read) = runtime.pending_paste.take() {
+        let mut reads = std::mem::take(&mut runtime.pending_paste);
+        for mut read in reads.drain(..) {
             if let Some(result) = read.poll_result() {
-                if let Ok(text) = result {
+                if let Ok(text) = result
+                    && runtime.text_focus
+                {
                     cpui_input.text.push_str(&text);
                 }
             } else {
-                runtime.pending_paste = Some(read);
+                runtime.pending_paste.push(read);
             }
         }
 
         // Drain keyboard messages even when CPUI does not own the keyboard, so
         // they are not replayed later.
-        let keyboard_active = runtime.text_focus || (config.keyboard_over_pointer && pointer_over);
+        let keyboard_active =
+            modal || runtime.text_focus || (config.keyboard_over_pointer && pointer_over);
         for event in keyboard.read() {
             if !keyboard_active
                 || event.window != window_entity
@@ -319,7 +405,7 @@ impl CpuiCardContext<'_, '_> {
                             cpui_input.text.push_str(&text);
                         }
                     } else {
-                        runtime.pending_paste = Some(read);
+                        runtime.pending_paste.push(read);
                     }
                 }
                 continue;
@@ -345,6 +431,15 @@ impl CpuiCardContext<'_, '_> {
         }
 
         for event in ime.read() {
+            let event_window = match event {
+                Ime::Preedit { window, .. }
+                | Ime::Commit { window, .. }
+                | Ime::Enabled { window }
+                | Ime::Disabled { window } => *window,
+            };
+            if event_window != window_entity {
+                continue;
+            }
             match event {
                 Ime::Preedit { value, cursor, .. } => {
                     runtime.preedit.clone_from(value);
@@ -390,21 +485,40 @@ impl CpuiCardContext<'_, '_> {
         if let Some(area) = output.ime_area {
             window.ime_position = Vec2::new(area.x + runtime.backing.x, area.y + runtime.backing.y);
         }
-        let cursor = pointer_over.then(|| convert::cursor_icon(output.cursor));
-        if runtime.cursor != cursor {
-            let icon = cursor.unwrap_or_default();
-            commands
-                .entity(window_entity)
-                .insert(CursorIcon::System(icon));
-            runtime.cursor = cursor;
+        if let Some(text) = &output.clipboard
+            && let Some(clipboard) = clipboard.as_mut()
+            && let Err(error) = clipboard.set_text(text.as_str())
+        {
+            warn!("cpui: failed to write the clipboard: {error}");
+        }
+
+        let cursor_active = pointer_over || runtime.primary_down;
+        if cursor_active {
+            let icon = convert::cursor_icon(output.cursor);
+            if runtime.cursor != Some(icon) {
+                if runtime.cursor_saved.is_none() {
+                    runtime.cursor_saved = Some(existing_cursor);
+                }
+                commands
+                    .entity(window_entity)
+                    .insert(CursorIcon::System(icon));
+                runtime.cursor = Some(icon);
+            }
+        } else if runtime.cursor_saved.is_some() {
+            match runtime.cursor_saved.take().flatten() {
+                Some(icon) => {
+                    commands.entity(window_entity).insert(icon);
+                }
+                None => {
+                    commands.entity(window_entity).remove::<CursorIcon>();
+                }
+            }
+            runtime.cursor = None;
         }
 
         input.pointer_over_card = pointer_over;
         input.text_focus = output.ime;
-        input.modal = layout
-            .cards
-            .iter()
-            .any(|card| card.covers_window(frame.window));
+        input.modal = modal;
 
         update_card_images(runtime, &output, images);
     }
@@ -457,26 +571,43 @@ struct CpuiCardsRuntime {
     ctx: cpui::Context,
     target: cpui::Offscreen,
     backing: CpuiCardRect,
+    window_entity: Entity,
     window: Vec2,
     scale: f32,
+    camera: Option<Entity>,
+    config: CpuiCardsConfig,
     cards: Vec<CpuiCardRect>,
     card_nodes: Vec<Entity>,
     card_images: Vec<Handle<Image>>,
     card_last: Vec<Vec<u32>>,
+    last_pointer: Option<(f32, f32)>,
     preedit: String,
     preedit_cursor: Option<(usize, usize)>,
-    pending_paste: Option<ClipboardRead>,
+    pending_paste: Vec<ClipboardRead>,
     primary_down: bool,
     pending_release: bool,
     text_focus: bool,
     ime_owned: bool,
     cursor: Option<SystemCursorIcon>,
+    cursor_saved: Option<Option<CursorIcon>>,
 }
 
-fn window_info(world: &mut World) -> Option<(f32, f32, f32)> {
-    let mut windows = world.query_filtered::<&Window, With<PrimaryWindow>>();
-    let window = windows.single(world).ok()?;
-    Some((window.width(), window.height(), window.scale_factor()))
+fn window_info(world: &mut World) -> Option<(Entity, f32, f32, f32)> {
+    let target = world.get_resource::<CpuiCardTarget>().copied();
+    let window_entity = target
+        .map(|target| target.window)
+        .filter(|entity| world.get::<Window>(*entity).is_some())
+        .or_else(|| {
+            let mut windows = world.query_filtered::<Entity, With<PrimaryWindow>>();
+            windows.single(world).ok()
+        })?;
+    let window = world.get::<Window>(window_entity)?;
+    Some((
+        window_entity,
+        window.width(),
+        window.height(),
+        window.scale_factor(),
+    ))
 }
 
 fn union(cards: &[CpuiCardRect]) -> CpuiCardRect {
@@ -506,6 +637,10 @@ fn backing_for(cards: &[CpuiCardRect], window: Vec2, config: &CpuiCardsConfig) -
     } else {
         backing
     }
+}
+
+fn covering_card(cards: &[CpuiCardRect], window: Vec2) -> Option<usize> {
+    cards.iter().rposition(|card| card.covers_window(window))
 }
 
 fn card_pixels(card: CpuiCardRect, backing: CpuiCardRect, scale: f32) -> (u32, u32, u32, u32) {
@@ -584,12 +719,20 @@ fn copy_snapshot_pixels(
 fn create_runtime(
     world: &mut World,
     cards: Vec<CpuiCardRect>,
+    window_entity: Entity,
     window: Vec2,
     scale: f32,
+    camera: Option<Entity>,
     config: &CpuiCardsConfig,
 ) -> Option<CpuiCardsRuntime> {
     let backing = backing_for(&cards, window, config);
-    let target = cpui::Offscreen::new_transparent(backing.w, backing.h, scale).ok()?;
+    let target = match cpui::Offscreen::new_transparent(backing.w, backing.h, scale) {
+        Ok(target) => target,
+        Err(error) => {
+            warn!("cpui: failed to create the card backing: {error}");
+            return None;
+        }
+    };
     let mut ctx = cpui::Context::new(config.theme);
     ctx.set_windows(cpui::Window::MAIN, &[cpui::Window::MAIN]);
 
@@ -602,44 +745,60 @@ fn create_runtime(
         }
     }
 
+    // A full-window card already contains the cards below it in its texture.
+    // Hide those nodes so they are not blended into the same pixels twice.
+    let covering = covering_card(&cards, window);
     let mut card_nodes = Vec::new();
     for (index, (card, image)) in cards.iter().zip(card_images.iter()).enumerate() {
-        let node = world
-            .spawn((
-                ImageNode::new(image.clone()).with_mode(NodeImageMode::Stretch),
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: px(card.x),
-                    top: px(card.y),
-                    width: px(card.w),
-                    height: px(card.h),
-                    ..default()
-                },
-                GlobalZIndex(config.z_index + index as i32),
-                Pickable::default(),
-            ))
-            .id();
-        card_nodes.push(node);
+        let mut entity = world.spawn((
+            ImageNode::new(image.clone()).with_mode(NodeImageMode::Stretch),
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(card.x),
+                top: px(card.y),
+                width: px(card.w),
+                height: px(card.h),
+                ..default()
+            },
+            GlobalZIndex(config.z_index + index as i32),
+        ));
+        entity.insert(if config.pickable {
+            Pickable::default()
+        } else {
+            Pickable::IGNORE
+        });
+        if let Some(camera) = camera {
+            entity.insert(UiTargetCamera(camera));
+        }
+        if covering.is_some_and(|covering| covering != index) {
+            entity.insert(Visibility::Hidden);
+        }
+        card_nodes.push(entity.id());
     }
 
     Some(CpuiCardsRuntime {
         ctx,
         target,
         backing,
+        window_entity,
         window,
         scale,
+        camera,
+        config: config.clone(),
         card_last: cards.iter().map(|_| Vec::new()).collect(),
         cards,
         card_nodes,
         card_images,
+        last_pointer: None,
         preedit: String::new(),
         preedit_cursor: None,
-        pending_paste: None,
+        pending_paste: Vec::new(),
         primary_down: false,
         pending_release: false,
         text_focus: false,
         ime_owned: false,
         cursor: None,
+        cursor_saved: None,
     })
 }
 
@@ -648,20 +807,26 @@ fn teardown(world: &mut World) {
         return;
     };
     for entity in &runtime.card_nodes {
-        world.despawn(*entity);
+        if world.get_entity(*entity).is_ok() {
+            world.despawn(*entity);
+        }
     }
-    if runtime.ime_owned || runtime.cursor.is_some() {
-        let mut windows = world.query_filtered::<Entity, With<PrimaryWindow>>();
-        if let Ok(entity) = windows.single(world) {
-            if runtime.ime_owned
-                && let Some(mut window) = world.get_mut::<Window>(entity)
-            {
-                window.ime_enabled = false;
+    let window_entity = runtime.window_entity;
+    if let Some(mut window) = world.get_mut::<Window>(window_entity)
+        && runtime.ime_owned
+    {
+        window.ime_enabled = false;
+        window.ime_position = Vec2::ZERO;
+    }
+    if let Some(saved) = runtime.cursor_saved
+        && world.get_entity(window_entity).is_ok()
+    {
+        match saved {
+            Some(icon) => {
+                world.entity_mut(window_entity).insert(icon);
             }
-            if runtime.cursor.is_some() {
-                world
-                    .entity_mut(entity)
-                    .insert(CursorIcon::System(SystemCursorIcon::Default));
+            None => {
+                world.entity_mut(window_entity).remove::<CursorIcon>();
             }
         }
     }
@@ -671,10 +836,19 @@ fn teardown(world: &mut World) {
     }
 }
 
+fn creation_config_changed(runtime: &CpuiCardsRuntime, config: &CpuiCardsConfig) -> bool {
+    runtime.config.margin != config.margin
+        || runtime.config.dense_threshold != config.dense_threshold
+        || runtime.config.theme != config.theme
+        || runtime.config.z_index != config.z_index
+        || runtime.config.pickable != config.pickable
+}
+
 /// Creates, resizes and tears down the lazy card runtime.
 fn sync_cards(world: &mut World) {
     let cards = world.resource::<CpuiCardLayout>().cards.clone();
-    let Some((width, height, window_scale)) = window_info(world) else {
+    let Some((window_entity, width, height, window_scale)) = window_info(world) else {
+        teardown(world);
         return;
     };
     if cards.is_empty() {
@@ -684,19 +858,51 @@ fn sync_cards(world: &mut World) {
     let config = world.resource::<CpuiCardsConfig>().clone();
     let scale = config.scale_override.unwrap_or(window_scale);
     let window = Vec2::new(width, height);
+    let camera = world
+        .get_resource::<CpuiCardTarget>()
+        .and_then(|target| target.camera);
 
     let rebuild = match world.get_non_send::<CpuiCardsRuntime>() {
         None => true,
         Some(runtime) => {
             runtime.cards != cards
+                || runtime.window_entity != window_entity
                 || (runtime.window - window).abs().max_element() > 0.01
                 || (runtime.scale - scale).abs() > 1e-4
+                || creation_config_changed(runtime, &config)
         }
     };
     if rebuild {
         teardown(world);
-        if let Some(runtime) = create_runtime(world, cards, window, scale, &config) {
+        if let Some(runtime) =
+            create_runtime(world, cards, window_entity, window, scale, camera, &config)
+        {
             world.insert_non_send(runtime);
+        }
+        return;
+    }
+
+    let camera_changed = world
+        .get_non_send::<CpuiCardsRuntime>()
+        .is_some_and(|runtime| runtime.camera != camera);
+    if camera_changed {
+        let nodes = world
+            .get_non_send::<CpuiCardsRuntime>()
+            .map(|runtime| runtime.card_nodes.clone())
+            .unwrap_or_default();
+        for node in nodes {
+            if world.get_entity(node).is_err() {
+                continue;
+            }
+            let mut entity = world.entity_mut(node);
+            if let Some(camera) = camera {
+                entity.insert(UiTargetCamera(camera));
+            } else {
+                entity.remove::<UiTargetCamera>();
+            }
+        }
+        if let Some(mut runtime) = world.get_non_send_mut::<CpuiCardsRuntime>() {
+            runtime.camera = camera;
         }
     }
 }
@@ -722,14 +928,14 @@ fn update_card_images(
         }
         if let Some(mut image) = images.get_mut(&runtime.card_images[i]) {
             image.data = Some(straight_bgra(&pixels));
+            runtime.card_last[i] = pixels;
         }
-        runtime.card_last[i] = pixels;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CpuiCardRect, backing_for, copy_snapshot_pixels, union};
+    use super::{CpuiCardRect, backing_for, copy_snapshot_pixels, covering_card, union};
     use crate::cards::CpuiCardsConfig;
     use bevy::math::Vec2;
     use cpui::Snapshot;
@@ -760,6 +966,13 @@ mod tests {
             copy_snapshot_pixels(&snapshot, 1, 1, 3, 3),
             vec![4, 0, 0, 0, 0, 0, 0, 0, 0]
         );
+    }
+
+    #[test]
+    fn the_last_window_sized_card_is_the_visible_one() {
+        let cards = [card(0.0, 0.0, 100.0, 100.0), card(0.0, 0.0, 1000.0, 1000.0)];
+        assert_eq!(covering_card(&cards, Vec2::new(1000.0, 1000.0)), Some(1));
+        assert_eq!(covering_card(&cards[..1], Vec2::new(1000.0, 1000.0)), None);
     }
 
     #[test]

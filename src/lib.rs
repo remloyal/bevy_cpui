@@ -47,6 +47,8 @@
 //!
 //! The earlier flat-surface API ([`CpuiPlugin`], [`CpuiSurface`], [`CpuiApp`]) is
 //! still available for a side panel or a transparent full-window overlay.
+//! Use [`CpuiCardTarget`] when the cards render into a non-primary window or a
+//! specific UI camera.
 //!
 //! [`CpuiSurface::Panel`]: CpuiSurface::Panel
 //! [`CpuiSurface::FullWindow`]: CpuiSurface::FullWindow
@@ -62,7 +64,7 @@ mod runtime;
 
 pub use cards::{
     CpuiCardContext, CpuiCardFrame, CpuiCardInputState, CpuiCardLayout, CpuiCardRect,
-    CpuiCardSystems, CpuiCardsConfig, CpuiCardsPlugin,
+    CpuiCardSystems, CpuiCardTarget, CpuiCardsConfig, CpuiCardsPlugin,
 };
 pub use config::{CpuiAppearance, CpuiConfig, CpuiDirty, CpuiInputState, CpuiPerf, CpuiSurface};
 pub use plugin::{CpuiPlugin, CpuiSystems};

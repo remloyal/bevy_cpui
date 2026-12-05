@@ -15,12 +15,12 @@
 
 use bevy::prelude::*;
 use bevy::text::FontSize;
-use bevy::window::WindowResolution;
+use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode, WindowResolution};
 use bevy::winit::WinitSettings;
 use bevy_cpui::cpui::{self, Place, Ui};
 use bevy_cpui::{
-    CpuiCardContext, CpuiCardFrame, CpuiCardLayout, CpuiCardRect, CpuiCardSystems, CpuiCardsConfig,
-    CpuiCardsPlugin,
+    CpuiCardContext, CpuiCardFrame, CpuiCardLayout, CpuiCardRect, CpuiCardSystems, CpuiCardTarget,
+    CpuiCardsConfig, CpuiCardsPlugin,
 };
 
 #[derive(Component)]
@@ -112,6 +112,16 @@ impl DemoState {
 }
 
 fn main() {
+    let width = std::env::var("CPUI_WIDTH")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(1280);
+    let height = std::env::var("CPUI_HEIGHT")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(800);
+    let fullscreen = std::env::var("CPUI_FULLSCREEN").is_ok_and(|value| value == "1");
+
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.04, 0.06, 0.08)))
         .insert_resource(WinitSettings::continuous())
@@ -119,7 +129,12 @@ fn main() {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "bevy_cpui - card backing".into(),
-                resolution: WindowResolution::new(1280, 800).with_scale_factor_override(1.0),
+                resolution: WindowResolution::new(width, height).with_scale_factor_override(1.0),
+                mode: if fullscreen {
+                    WindowMode::BorderlessFullscreen(MonitorSelection::Primary)
+                } else {
+                    WindowMode::Windowed
+                },
                 ..default()
             }),
             ..default()
@@ -137,8 +152,14 @@ fn main() {
         .run();
 }
 
-fn setup_scene(mut commands: Commands) {
-    commands.spawn((Camera2d, IsDefaultUiCamera));
+fn setup_scene(mut commands: Commands, windows: Query<Entity, With<PrimaryWindow>>) {
+    let camera = commands.spawn((Camera2d, IsDefaultUiCamera)).id();
+    if let Ok(window) = windows.single() {
+        commands.insert_resource(CpuiCardTarget {
+            window,
+            camera: Some(camera),
+        });
+    }
     for row in 0..5 {
         for col in 0..8 {
             let shade = 0.08 + (row + col) as f32 * 0.012;

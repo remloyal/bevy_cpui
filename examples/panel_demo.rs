@@ -401,7 +401,7 @@ impl DemoUi {
 
         ui.card().children(|ui| {
             ui.heading("Tooltip");
-            ui.text("Hover the button above; the tooltip is painted by CPUI inside the panel.")
+            ui.text("Hover the button above; the tooltip is painted by CPUI inside the card.")
                 .muted();
             ui.button("Tooltip target")
                 .outline()
