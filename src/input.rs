@@ -3,7 +3,7 @@ use bevy::input::keyboard::{KeyCode, KeyboardInput};
 use bevy::input::mouse::{AccumulatedMouseScroll, MouseButton, MouseScrollUnit};
 use bevy::input::{ButtonInput, ButtonState};
 use bevy::picking::Pickable;
-use bevy::prelude::{MessageReader, NonSendMut, Query, Res, ResMut, Vec2, With};
+use bevy::prelude::{Entity, MessageReader, NonSendMut, Query, Res, ResMut, Vec2, With};
 use bevy::time::{Real, Time};
 use bevy::window::{Ime, PrimaryWindow, Window};
 
@@ -87,7 +87,7 @@ fn snapshot_has_alpha(snapshot: &cpui::Snapshot, cursor: Vec2, scale: f32) -> bo
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_input(
     mut runtime: Option<NonSendMut<CpuiRuntime>>,
-    windows: Query<&Window, With<PrimaryWindow>>,
+    windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     scroll: Res<AccumulatedMouseScroll>,
@@ -101,7 +101,7 @@ pub(crate) fn forward_input(
     let Some(runtime) = runtime.as_deref_mut() else {
         return;
     };
-    let Ok(window) = windows.single() else {
+    let Ok((window_entity, window)) = windows.single() else {
         return;
     };
 
@@ -130,8 +130,10 @@ pub(crate) fn forward_input(
     }
 
     let left = MouseButton::Left;
-    input.down = inside && mouse.pressed(left);
     input.pressed = inside && mouse.just_pressed(left);
+    // Keep a drag alive while the pointer is outside the panel: CPUI's own window host only
+    // clears `down` when the button is released, not when the pointer leaves the surface.
+    input.down = mouse.pressed(left) && (runtime.primary_down || input.pressed);
     // Deliver the release even if the pointer left the panel during a drag.
     input.released = mouse.just_released(left) && (inside || runtime.primary_down);
     input.secondary = inside && mouse.just_pressed(MouseButton::Right);
@@ -181,7 +183,8 @@ pub(crate) fn forward_input(
         inside || runtime.text_focus
     };
     for event in keyboard.read() {
-        if !keyboard_active || event.state != ButtonState::Pressed {
+        if !keyboard_active || event.window != window_entity || event.state != ButtonState::Pressed
+        {
             continue;
         }
 
@@ -219,7 +222,7 @@ pub(crate) fn forward_input(
         match shortcut.and_then(|shortcut| convert::editing(shortcut, convert::APPLE)) {
             Some(key) => {
                 if !event.repeat || convert::repeats(key) {
-                    input.keys.push(key);
+                    input.push_key(key);
                 }
                 // A held Space keeps typing, as it does in CPUI's own window.
                 if key == cpui::Key::Space {
@@ -241,6 +244,15 @@ pub(crate) fn forward_input(
     // Input method composition belongs to a CPUI text field; drain it either way.
     let mut ime_changed = false;
     for event in ime.read() {
+        let event_window = match event {
+            Ime::Preedit { window, .. }
+            | Ime::Commit { window, .. }
+            | Ime::Enabled { window }
+            | Ime::Disabled { window } => *window,
+        };
+        if event_window != window_entity {
+            continue;
+        }
         match event {
             Ime::Preedit { value, cursor, .. } => {
                 runtime.preedit.clone_from(value);
@@ -385,6 +397,90 @@ mod tests {
 
     fn input(app: &App) -> &cpui::Input {
         &app.world().non_send::<CpuiRuntime>().ctx.input
+    }
+
+    #[test]
+    fn a_drag_that_leaves_the_panel_keeps_the_button_held() {
+        let (mut app, window) = test_app();
+        let press = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .press(MouseButton::Left);
+        };
+        let release = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .release(MouseButton::Left);
+        };
+        let clear = |app: &mut App| {
+            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            buttons.clear_just_pressed(MouseButton::Left);
+            buttons.clear_just_released(MouseButton::Left);
+        };
+        let move_to = |app: &mut App, position: Vec2| {
+            app.world_mut()
+                .get_mut::<Window>(window)
+                .expect("the primary window")
+                .set_cursor_position(Some(position));
+        };
+
+        move_to(&mut app, Vec2::new(10.0, 10.0));
+        press(&mut app);
+        app.update();
+        clear(&mut app);
+        assert!(input(&app).pressed && input(&app).down);
+
+        // The runtime's panel is 320 by 200 logical pixels.
+        move_to(&mut app, Vec2::new(400.0, 300.0));
+        app.update();
+        clear(&mut app);
+        let state = input(&app);
+        assert!(state.down, "the drag stays held outside the panel");
+        assert_eq!(state.pointer, None);
+
+        release(&mut app);
+        app.update();
+        clear(&mut app);
+        let state = input(&app);
+        assert!(state.released);
+        assert!(!state.down);
+    }
+
+    #[test]
+    fn keyboard_and_ime_events_from_another_window_are_ignored() {
+        let (mut app, window) = test_app();
+        let other = app.world_mut().spawn(Window::default()).id();
+        press_key(
+            &mut app,
+            other,
+            KeyCode::KeyA,
+            LogicalKey::Character("a".into()),
+            Some("a"),
+        );
+        app.world_mut().write_message(Ime::Preedit {
+            window: other,
+            value: "に".into(),
+            cursor: Some((0, 0)),
+        });
+        app.update();
+        assert!(input(&app).text.is_empty());
+        assert!(input(&app).preedit.is_empty());
+
+        press_key(
+            &mut app,
+            window,
+            KeyCode::KeyA,
+            LogicalKey::Character("a".into()),
+            Some("a"),
+        );
+        app.world_mut().write_message(Ime::Preedit {
+            window,
+            value: "に".into(),
+            cursor: Some((0, 0)),
+        });
+        app.update();
+        assert_eq!(input(&app).text, "a");
+        assert_eq!(input(&app).preedit, "に");
     }
 
     #[test]

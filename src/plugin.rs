@@ -10,17 +10,13 @@ use bevy::picking::PickingSystems;
 use bevy::prelude::{
     App, IntoScheduleConfigs, Plugin, PostUpdate, PreUpdate, Startup, SystemSet, With, World,
 };
-use bevy::render::Render;
-use bevy::render::RenderApp;
-use bevy::render::RenderSystems;
-use bevy::render::extract_resource::ExtractResourcePlugin;
 use bevy::window::{PrimaryWindow, Window};
 use bevy::winit::{EventLoopProxyWrapper, WinitUserEvent};
 
 use crate::config::{CpuiAppearance, CpuiConfig, CpuiDirty, CpuiInputState, CpuiPerf, CpuiSurface};
 use crate::input::{forward_input, hit_test_overlay};
 use crate::node::panel_bundle;
-use crate::render::{CpuiPatch, flush_cpui_patch, image_from_snapshot, render_cpui};
+use crate::render::{image_from_snapshot, register_patch_pipeline, render_cpui};
 use crate::runtime::{CpuiApp, CpuiRuntime, CpuiTexture};
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -69,11 +65,7 @@ impl<A: cpui::App + Send + Sync + 'static> Plugin for CpuiPlugin<A> {
         app.init_resource::<CpuiPerf>();
         app.init_resource::<CpuiInputState>();
         app.init_resource::<CpuiDirty>();
-        app.init_resource::<CpuiPatch>();
-        app.add_plugins(ExtractResourcePlugin::<CpuiPatch>::default());
-        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
-            render_app.add_systems(Render, flush_cpui_patch.in_set(RenderSystems::Queue));
-        }
+        register_patch_pipeline(app);
 
         app.add_systems(Startup, setup_cpui::<A>);
         app.add_systems(
@@ -207,6 +199,8 @@ where
         last_pixels,
         output.repaint,
         output.wake,
+        // `CpuiConfig::idle_skip` is applied every frame; this only keeps
+        // `CPUI_IDLE_SKIP=1` working as a host-side fallback.
         std::env::var("CPUI_IDLE_SKIP").is_ok_and(|value| value == "1"),
     ));
     world.resource_mut::<CpuiPerf>().log_perf = log_perf;

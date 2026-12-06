@@ -63,8 +63,8 @@ mod render;
 mod runtime;
 
 pub use cards::{
-    CpuiCardContext, CpuiCardFrame, CpuiCardInputState, CpuiCardLayout, CpuiCardRect,
-    CpuiCardSystems, CpuiCardTarget, CpuiCardsConfig, CpuiCardsPlugin,
+    CpuiCardContext, CpuiCardDirty, CpuiCardFrame, CpuiCardInputState, CpuiCardLayout,
+    CpuiCardRect, CpuiCardSystems, CpuiCardTarget, CpuiCardsConfig, CpuiCardsPlugin,
 };
 pub use config::{CpuiAppearance, CpuiConfig, CpuiDirty, CpuiInputState, CpuiPerf, CpuiSurface};
 pub use plugin::{CpuiPlugin, CpuiSystems};

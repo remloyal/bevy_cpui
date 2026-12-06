@@ -40,6 +40,13 @@ pub struct CpuiConfig {
     /// application shortcuts; text fields still receive keyboard input through
     /// `text_focus`.
     pub keyboard_over_pointer: bool,
+    /// Skip `Context::frame` while CPUI is settled and nothing changed.
+    ///
+    /// Input, appearance changes, a marked [`CpuiDirty`], a CPUI repaint request
+    /// and a due timed redraw still force a frame. Read every frame, so a host
+    /// can toggle it at runtime. Leave this off while the UI reads a clock or
+    /// another resource the plugin cannot see changing.
+    pub idle_skip: bool,
     /// Log average frame/copy/upload timings every two seconds.
     pub log_perf: bool,
 }
@@ -51,6 +58,7 @@ impl Default for CpuiConfig {
             theme: cpui::Theme::dark(),
             scale_override: None,
             keyboard_over_pointer: true,
+            idle_skip: false,
             log_perf: true,
         }
     }

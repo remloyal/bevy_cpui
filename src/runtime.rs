@@ -39,7 +39,8 @@ pub struct CpuiRuntime {
     pub(crate) input_dirty: bool,
     /// Last pointer position written to CPUI.
     pub(crate) last_pointer: Option<(f32, f32)>,
-    /// Skip `Context::frame` when CPUI is settled and nothing changed.
+    /// The `CPUI_IDLE_SKIP=1` fallback; [`CpuiConfig::idle_skip`](crate::CpuiConfig::idle_skip)
+    /// is read every frame and combined with this.
     pub(crate) idle_skip: bool,
     /// Last transparent snapshot, used to skip idle uploads.
     pub(crate) last_pixels: Vec<u32>,

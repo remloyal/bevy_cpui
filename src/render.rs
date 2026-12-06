@@ -1,7 +1,7 @@
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
-use bevy::app::AppExit;
+use bevy::app::{App, AppExit};
 use bevy::asset::{Assets, Handle, RenderAssetUsages};
 use bevy::clipboard::Clipboard;
 use bevy::ecs::change_detection::{DetectChanges, DetectChangesMut};
@@ -9,15 +9,15 @@ use bevy::ecs::prelude::{Commands, Entity, Local, Query, Res, ResMut};
 use bevy::image::{Image, ImageSampler};
 use bevy::log::warn;
 use bevy::math::{UVec2, Vec2};
-use bevy::prelude::{ImageNode, NonSendMut, Resource, With};
-use bevy::render::RenderApp;
-use bevy::render::extract_resource::ExtractResource;
+use bevy::prelude::{ImageNode, IntoScheduleConfigs, NonSendMut, Resource, With};
+use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::{
     Extent3d, Origin3d, TexelCopyBufferLayout, TextureDimension, TextureFormat,
 };
 use bevy::render::renderer::RenderQueue;
 use bevy::render::texture::GpuImage;
+use bevy::render::{Render, RenderApp, RenderSystems};
 use bevy::time::{Real, Time};
 use bevy::ui::{Node, percent, px};
 use bevy::window::{CursorIcon, PrimaryWindow, Window};
@@ -27,66 +27,133 @@ use crate::convert;
 use crate::node::CpuiPanel;
 use crate::runtime::{CpuiApp, CpuiRuntime, CpuiTexture};
 
-/// One dirty rectangle of the CPUI image, handed to the render world so it can
+/// One dirty rectangle of a CPUI image, handed to the render world so it can
 /// update the texture in place.
-#[derive(Resource, Clone, ExtractResource)]
-#[extract_app(RenderApp)]
-pub(crate) struct CpuiPatch {
+#[derive(Clone)]
+pub(crate) struct CpuiPatchItem {
     pub image: Handle<Image>,
     pub origin: UVec2,
     pub size: UVec2,
     /// Shared with the render world, so extracting the resource does not copy it.
     pub data: Arc<[u8]>,
+}
+
+/// The dirty rectangles queued by one upload path.
+///
+/// The panel and the cards keep separate batches: they send at different points of the
+/// schedule, and a full-image update on one path must not discard the other path's patches.
+#[derive(Clone, Default)]
+pub(crate) struct CpuiPatchBatch {
+    pub items: Vec<CpuiPatchItem>,
+    /// The batch is flushed once per serial, even if the render world runs it several times.
     pub serial: u64,
 }
 
-impl Default for CpuiPatch {
-    fn default() -> Self {
-        Self {
-            image: Handle::default(),
-            origin: UVec2::ZERO,
-            size: UVec2::ZERO,
-            data: Arc::default(),
-            serial: 0,
-        }
+impl CpuiPatchBatch {
+    /// Drops the pending rectangles without rewinding the serial.
+    ///
+    /// `flush_cpui_patch` skips a serial it already wrote, so resetting the serial here could
+    /// make the next batch equal to the last one and never reach the textures.
+    pub(crate) fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    /// Replaces the queued rectangles and advances the serial.
+    pub(crate) fn send(&mut self, items: Vec<CpuiPatchItem>) {
+        debug_assert!(
+            !items.is_empty(),
+            "a patch batch carries at least one rectangle"
+        );
+        self.items = items;
+        self.serial = self.serial.wrapping_add(1).max(1);
     }
 }
 
-/// Writes the extracted dirty rectangle into the existing GPU texture.
+/// The patch batches extracted into the render world.
+#[derive(Resource, Clone, ExtractResource, Default)]
+#[extract_app(RenderApp)]
+pub(crate) struct CpuiPatch {
+    /// Rectangles queued by the flat panel path.
+    pub panel: CpuiPatchBatch,
+    /// Rectangles queued by the card path.
+    pub cards: CpuiPatchBatch,
+}
+
+/// Registers the patch extraction and flush systems once for both plugins.
+///
+/// Adding the same extract or flush system twice would make the schedules
+/// ambiguous, so whichever plugin is built first owns the registration.
+pub(crate) fn register_patch_pipeline(app: &mut App) {
+    if app.is_plugin_added::<ExtractResourcePlugin<CpuiPatch>>() {
+        return;
+    }
+    app.init_resource::<CpuiPatch>();
+    app.add_plugins(ExtractResourcePlugin::<CpuiPatch>::default());
+    if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+        render_app.add_systems(Render, flush_cpui_patch.in_set(RenderSystems::Queue));
+    }
+}
+
+/// Writes the extracted dirty rectangles into the existing GPU textures.
 pub(crate) fn flush_cpui_patch(
     patch: Res<CpuiPatch>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     queue: Res<RenderQueue>,
-    mut last_serial: Local<u64>,
+    mut last_panel_serial: Local<u64>,
+    mut last_card_serial: Local<u64>,
 ) {
-    if patch.serial == 0 || patch.size == UVec2::ZERO || patch.serial == *last_serial {
+    flush_patch_batch(&patch.panel, &gpu_images, &queue, &mut last_panel_serial);
+    flush_patch_batch(&patch.cards, &gpu_images, &queue, &mut last_card_serial);
+}
+
+/// Writes one batch's rectangles and marks it flushed when every texture was available.
+fn flush_patch_batch(
+    batch: &CpuiPatchBatch,
+    gpu_images: &RenderAssets<GpuImage>,
+    queue: &RenderQueue,
+    last_serial: &mut u64,
+) {
+    if batch.serial == 0 || batch.serial == *last_serial || batch.items.is_empty() {
         return;
     }
-    let Some(gpu) = gpu_images.get(patch.image.id()) else {
-        return;
-    };
+    let mut wrote = false;
+    let mut missing = false;
+    for item in &batch.items {
+        if item.size == UVec2::ZERO || item.data.is_empty() {
+            continue;
+        }
+        let Some(gpu) = gpu_images.get(item.image.id()) else {
+            // The texture is not prepared yet; keep the batch for the next frame so the
+            // rectangles are not lost.
+            missing = true;
+            continue;
+        };
 
-    let mut destination = gpu.texture.as_image_copy();
-    destination.origin = Origin3d {
-        x: patch.origin.x,
-        y: patch.origin.y,
-        z: 0,
-    };
-    queue.write_texture(
-        destination,
-        patch.data.as_ref(),
-        TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(patch.size.x * 4),
-            rows_per_image: Some(patch.size.y),
-        },
-        Extent3d {
-            width: patch.size.x,
-            height: patch.size.y,
-            depth_or_array_layers: 1,
-        },
-    );
-    *last_serial = patch.serial;
+        let mut destination = gpu.texture.as_image_copy();
+        destination.origin = Origin3d {
+            x: item.origin.x,
+            y: item.origin.y,
+            z: 0,
+        };
+        queue.write_texture(
+            destination,
+            item.data.as_ref(),
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(item.size.x * 4),
+                rows_per_image: Some(item.size.y),
+            },
+            Extent3d {
+                width: item.size.x,
+                height: item.size.y,
+                depth_or_array_layers: 1,
+            },
+        );
+        wrote = true;
+    }
+    if wrote && !missing {
+        *last_serial = batch.serial;
+    }
 }
 
 /// Turns a CPUI snapshot into a Bevy image.
@@ -165,7 +232,7 @@ fn unpremultiply(channel: u32, alpha: u32) -> u32 {
 }
 
 /// Converts one premultiplied `0xAARRGGBB` pixel to straight-alpha BGRA.
-fn straight_bgra(pixel: u32) -> [u8; 4] {
+pub(crate) fn straight_bgra(pixel: u32) -> [u8; 4] {
     let a = (pixel >> 24) & 0xff;
     let r = (pixel >> 16) & 0xff;
     let g = (pixel >> 8) & 0xff;
@@ -182,8 +249,29 @@ fn straight_bgra(pixel: u32) -> [u8; 4] {
     [b as u8, g as u8, r as u8, a as u8]
 }
 
-/// Writes a snapshot rectangle into a BGRA buffer at `(dst_x, dst_y)`.
-fn write_pixel_rect(
+#[allow(clippy::too_many_arguments)]
+fn write_pixel_rect_with(
+    data: &mut [u8],
+    stride: usize,
+    dst_x: usize,
+    dst_y: usize,
+    pixels: &[u32],
+    src_width: usize,
+    rect: (u32, u32, u32, u32),
+    convert: impl Fn(u32) -> [u8; 4],
+) {
+    let (x0, y0, x1, y1) = rect;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let i = (dst_y + (y - y0) as usize) * stride + (dst_x + (x - x0) as usize) * 4;
+            let pixel = pixels[y as usize * src_width + x as usize];
+            data[i..i + 4].copy_from_slice(&convert(pixel));
+        }
+    }
+}
+
+/// Writes a transparent snapshot rectangle into a BGRA buffer at `(dst_x, dst_y)`.
+pub(crate) fn write_pixel_rect(
     data: &mut [u8],
     stride: usize,
     dst_x: usize,
@@ -192,21 +280,45 @@ fn write_pixel_rect(
     src_width: usize,
     rect: (u32, u32, u32, u32),
 ) {
-    let (x0, y0, x1, y1) = rect;
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let i = (dst_y + (y - y0) as usize) * stride + (dst_x + (x - x0) as usize) * 4;
-            data[i..i + 4]
-                .copy_from_slice(&straight_bgra(pixels[y as usize * src_width + x as usize]));
-        }
-    }
+    write_pixel_rect_with(
+        data,
+        stride,
+        dst_x,
+        dst_y,
+        pixels,
+        src_width,
+        rect,
+        straight_bgra,
+    );
+}
+
+/// Writes an opaque snapshot rectangle into a BGRA buffer.
+///
+/// Opaque targets already carry full alpha, so the conversion only forces it and swaps
+/// the channels; no unpremultiply is involved.
+fn write_opaque_pixel_rect(
+    data: &mut [u8],
+    pixels: &[u32],
+    src_width: usize,
+    rect: (u32, u32, u32, u32),
+) {
+    let width = (rect.2 - rect.0 + 1) as usize;
+    write_pixel_rect_with(data, width * 4, 0, 0, pixels, src_width, rect, |pixel| {
+        (pixel | 0xFF00_0000).to_le_bytes()
+    });
 }
 
 /// Above this share of the window, rewriting the whole image beats a patch.
-const FULL_UPDATE_PERCENT: u64 = 60;
+pub(crate) const FULL_UPDATE_PERCENT: u64 = 60;
+
+/// Whether CPUI's declared damage already covers enough of the surface that the pixel diff
+/// cannot lead anywhere but the whole-image path.
+fn damage_covers_most(damaged: f32, logical_area: f32) -> bool {
+    damaged > 0.0 && damaged * 100.0 >= logical_area * FULL_UPDATE_PERCENT as f32
+}
 
 /// Bounding box of differing pixels, in physical pixels, inclusive.
-fn dirty_bounds(prev: &[u32], next: &[u32], width: u32) -> Option<(u32, u32, u32, u32)> {
+pub(crate) fn dirty_bounds(prev: &[u32], next: &[u32], width: u32) -> Option<(u32, u32, u32, u32)> {
     let w = width as usize;
     if w == 0 || prev.len() != next.len() || !prev.len().is_multiple_of(w) {
         return None;
@@ -339,8 +451,7 @@ pub(crate) fn render_cpui<A>(
             runtime.scale = scale;
             runtime.transparent = true;
             runtime.last_pixels = last_pixels;
-            patch.size = UVec2::ZERO;
-            patch.data = Arc::default();
+            patch.panel.clear();
             commands.insert_resource(CpuiTexture(handle));
 
             (output, frame_time, true)
@@ -391,8 +502,7 @@ pub(crate) fn render_cpui<A>(
             runtime.scale = scale;
             runtime.transparent = false;
             runtime.last_pixels.clear();
-            patch.size = UVec2::ZERO;
-            patch.data = Arc::default();
+            patch.panel.clear();
             commands.insert_resource(CpuiTexture(handle));
 
             (output, frame_time, true)
@@ -402,7 +512,10 @@ pub(crate) fn render_cpui<A>(
         // signal is pending. The transparent path would still run the UI passes
         // and layout even when upstream skips rasterization.
         let now = runtime.base + time.elapsed();
-        let draw = !runtime.idle_skip
+        // `CpuiConfig::idle_skip` is read every frame so a host can toggle it;
+        // the runtime flag only carries the `CPUI_IDLE_SKIP` fallback.
+        let idle_skip = config.idle_skip || runtime.idle_skip;
+        let draw = !idle_skip
             || FrameSignals {
                 input_dirty: runtime.input_dirty,
                 app_changed: user.is_changed(),
@@ -440,8 +553,23 @@ pub(crate) fn render_cpui<A>(
         // the changed bounding box into the existing GPU texture.
         if output.drawn && output.damaged > 0.0 && !freshly_uploaded {
             let snapshot = runtime.target.snapshot();
-            if let Some(rect) = dirty_bounds(&runtime.last_pixels, &snapshot.pixels, snapshot.width)
-            {
+            // CPUI already knows which paint rectangles changed. When they cover most of the
+            // surface, skip the full-frame diff: the whole-image path below wins anyway.
+            let full = (
+                0,
+                0,
+                snapshot.width.saturating_sub(1),
+                snapshot.height.saturating_sub(1),
+            );
+            let rect = if damage_covers_most(
+                output.damaged,
+                runtime.logical_size.x * runtime.logical_size.y,
+            ) {
+                Some(full)
+            } else {
+                dirty_bounds(&runtime.last_pixels, &snapshot.pixels, snapshot.width)
+            };
+            if let Some(rect) = rect {
                 let bbox_area = u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1);
                 let full_area = u64::from(snapshot.width) * u64::from(snapshot.height);
                 if perf.dirty_stats {
@@ -474,8 +602,9 @@ pub(crate) fn render_cpui<A>(
                             warn!("cpui: transparent snapshot size changed; waiting for resize");
                         }
                     }
-                    patch.serial = 0;
-                    patch.data = Arc::default();
+                    // Drop a batch the render world has not applied yet: resetting the serial
+                    // could make the next batch reuse the last flushed serial and be skipped.
+                    patch.panel.clear();
                 } else if actual == Some(expected) {
                     let (x0, y0, x1, y1) = rect;
                     let width = (x1 - x0 + 1) as usize;
@@ -524,11 +653,12 @@ pub(crate) fn render_cpui<A>(
                         dst.copy_from_slice(src);
                     }
 
-                    patch.image = runtime.image.clone();
-                    patch.origin = UVec2::new(x0, y0);
-                    patch.size = UVec2::new(x1 - x0 + 1, y1 - y0 + 1);
-                    patch.data = Arc::from(runtime.patch_data.as_slice());
-                    patch.serial = patch.serial.wrapping_add(1).max(1);
+                    patch.panel.send(vec![CpuiPatchItem {
+                        image: runtime.image.clone(),
+                        origin: UVec2::new(x0, y0),
+                        size: UVec2::new(width as u32, height as u32),
+                        data: Arc::from(runtime.patch_data.as_slice()),
+                    }]);
                 } else {
                     warn!("cpui: transparent snapshot size changed; waiting for resize");
                 }
@@ -536,18 +666,95 @@ pub(crate) fn render_cpui<A>(
         }
     } else if output.damaged > 0.0 && !freshly_uploaded {
         let snapshot = runtime.target.snapshot();
-        if let Some(mut image) = images.get_mut(&runtime.image) {
-            let expected = (snapshot.width, snapshot.height);
-            let actual = (
+        let expected = (snapshot.width, snapshot.height);
+        let actual = images.get(&runtime.image).map(|image| {
+            (
                 image.texture_descriptor.size.width,
                 image.texture_descriptor.size.height,
+            )
+        });
+        if actual != Some(expected) {
+            warn!("cpui: snapshot size {expected:?} does not match image {actual:?}");
+        } else {
+            let full_area = u64::from(snapshot.width) * u64::from(snapshot.height);
+            let full = (
+                0,
+                0,
+                snapshot.width.saturating_sub(1),
+                snapshot.height.saturating_sub(1),
             );
-            if expected != actual {
-                warn!("cpui: snapshot size {expected:?} does not match image {actual:?}");
+            // The mirror is empty after startup and after a resize; the first damaged
+            // frame seeds it with a full upload. Afterwards only dirty rectangles go out.
+            let rect = if runtime.last_pixels.len() != snapshot.pixels.len()
+                || damage_covers_most(
+                    output.damaged,
+                    runtime.logical_size.x * runtime.logical_size.y,
+                ) {
+                Some(full)
             } else {
-                let data = image.data.get_or_insert_with(Vec::new);
-                write_pixels(data, &snapshot.pixels, false);
-                uploaded_bytes = data.len() as u64;
+                dirty_bounds(&runtime.last_pixels, &snapshot.pixels, snapshot.width)
+            };
+            if let Some(rect) = rect {
+                let bbox_area = u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1);
+                if perf.dirty_stats {
+                    perf.record_dirty_bbox(bbox_area, full_area);
+                }
+                // Past a share of the surface a normal full-image update is cheaper than a
+                // patch: it avoids the patch buffer and the extra copies.
+                if bbox_area * 100 >= full_area * FULL_UPDATE_PERCENT {
+                    if let Some(mut image) = images.get_mut(&runtime.image) {
+                        let data = image.data.get_or_insert_with(Vec::new);
+                        write_pixels(data, &snapshot.pixels, false);
+                        uploaded_bytes = data.len() as u64;
+                    }
+                    runtime.last_pixels.clear();
+                    runtime.last_pixels.extend_from_slice(&snapshot.pixels);
+                    patch.panel.clear();
+                } else {
+                    let (x0, y0, x1, y1) = rect;
+                    let width = (x1 - x0 + 1) as usize;
+                    let height = (y1 - y0 + 1) as usize;
+
+                    runtime.patch_data.clear();
+                    runtime.patch_data.resize(width * height * 4, 0);
+                    write_opaque_pixel_rect(
+                        &mut runtime.patch_data,
+                        &snapshot.pixels,
+                        snapshot.width as usize,
+                        rect,
+                    );
+                    uploaded_bytes = runtime.patch_data.len() as u64;
+
+                    // Keep the CPU-side image current without a full asset re-upload.
+                    if let Some(image) = images.get_mut_untracked(&runtime.image)
+                        && let Some(data) = image.data.as_mut()
+                    {
+                        let mirror_stride = snapshot.width as usize * 4;
+                        let patch_stride = width * 4;
+                        for (row, y) in (y0..=y1).enumerate() {
+                            let src =
+                                &runtime.patch_data[row * patch_stride..(row + 1) * patch_stride];
+                            let start = y as usize * mirror_stride + x0 as usize * 4;
+                            data[start..start + patch_stride].copy_from_slice(src);
+                        }
+                    }
+
+                    // Mirror only the changed rows for the next diff.
+                    let stride = snapshot.width as usize;
+                    for y in y0..=y1 {
+                        let start = y as usize * stride + x0 as usize;
+                        let end = start + width;
+                        runtime.last_pixels[start..end]
+                            .copy_from_slice(&snapshot.pixels[start..end]);
+                    }
+
+                    patch.panel.send(vec![CpuiPatchItem {
+                        image: runtime.image.clone(),
+                        origin: UVec2::new(x0, y0),
+                        size: UVec2::new(width as u32, height as u32),
+                        data: Arc::from(runtime.patch_data.as_slice()),
+                    }]);
+                }
             }
         }
     }
@@ -608,8 +815,68 @@ pub(crate) fn render_cpui<A>(
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameSignals, dirty_bounds, straight_bgra, unpremultiply, write_pixel_rect, write_pixels,
+        CpuiPatch, CpuiPatchBatch, CpuiPatchItem, FrameSignals, damage_covers_most, dirty_bounds,
+        straight_bgra, unpremultiply, write_opaque_pixel_rect, write_pixel_rect, write_pixels,
     };
+    use bevy::asset::Handle;
+    use bevy::math::UVec2;
+    use std::sync::Arc;
+
+    fn item(origin: UVec2, size: UVec2) -> CpuiPatchItem {
+        CpuiPatchItem {
+            image: Handle::default(),
+            origin,
+            size,
+            data: Arc::from([0u8; 4]),
+        }
+    }
+
+    #[test]
+    fn clearing_a_patch_keeps_the_serial() {
+        let mut patch = CpuiPatchBatch {
+            items: vec![item(UVec2::new(1, 2), UVec2::new(2, 2))],
+            serial: 7,
+        };
+        patch.clear();
+        assert_eq!(patch.serial, 7);
+        assert!(patch.items.is_empty());
+    }
+
+    #[test]
+    fn sending_a_batch_replaces_the_items_and_advances_the_serial() {
+        let mut patch = CpuiPatchBatch::default();
+        patch.send(vec![item(UVec2::ZERO, UVec2::new(1, 1))]);
+        patch.send(vec![
+            item(UVec2::new(1, 0), UVec2::new(2, 1)),
+            item(UVec2::new(0, 1), UVec2::new(1, 2)),
+        ]);
+        assert_eq!(patch.serial, 2);
+        assert_eq!(patch.items.len(), 2);
+        assert_eq!(patch.items[0].origin, UVec2::new(1, 0));
+    }
+
+    #[test]
+    fn panel_and_card_batches_advance_independently() {
+        let mut patch = CpuiPatch::default();
+        patch.panel.send(vec![item(UVec2::ZERO, UVec2::new(1, 1))]);
+        patch.cards.send(vec![item(UVec2::ZERO, UVec2::new(2, 2))]);
+        patch.panel.send(vec![item(UVec2::ZERO, UVec2::new(1, 1))]);
+        assert_eq!(patch.panel.serial, 2);
+        assert_eq!(patch.cards.serial, 1);
+
+        patch.cards.clear();
+        assert_eq!(patch.cards.serial, 1);
+        assert!(patch.cards.items.is_empty());
+        assert_eq!(patch.panel.items.len(), 1);
+    }
+
+    #[test]
+    fn declared_damage_skips_the_diff_past_the_full_update_share() {
+        assert!(damage_covers_most(600.0, 1000.0));
+        assert!(damage_covers_most(1200.0, 1000.0));
+        assert!(!damage_covers_most(599.0, 1000.0));
+        assert!(!damage_covers_most(0.0, 1000.0));
+    }
 
     #[test]
     fn dirty_bounds_is_none_for_identical_frames() {
@@ -647,6 +914,17 @@ mod tests {
         let mut data = Vec::new();
         write_pixels(&mut data, &[0x0012_3456], false);
         assert_eq!(data, vec![0x56, 0x34, 0x12, 0xff]);
+    }
+
+    #[test]
+    fn an_opaque_rect_writes_forced_alpha_bgra() {
+        let source = [0x0012_3456u32, 0x00ff_ffff, 0x0000_0000, 0x0011_2233];
+        let mut data = vec![0u8; 2 * 2 * 4];
+        write_opaque_pixel_rect(&mut data, &source, 2, (1, 0, 1, 1));
+        assert_eq!(&data[0..4], &[0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(&data[4..8], &[0x33, 0x22, 0x11, 0xff]);
+        // Pixels outside the rectangle stay untouched.
+        assert_eq!(&data[8..12], &[0, 0, 0, 0]);
     }
 
     #[test]

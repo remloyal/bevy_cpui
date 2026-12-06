@@ -35,7 +35,10 @@ through the card's transparent pixels.
   bridge.
 - Lazy CPUI context and card textures: created when the first card appears and
   dropped with the last one.
-- Per-card change detection; unchanged cards are compared but not uploaded.
+- Per-card change detection: only the dirty rectangle inside a changed card is
+  converted and uploaded.
+- Optional idle-frame skipping (`idle_skip` + `CpuiCardDirty`): CPUI frames
+  stop entirely while the cards are settled.
 - Keyboard, IME, clipboard, scroll and cursor forwarding with an explicit input
   policy for HUDs.
 
@@ -104,7 +107,7 @@ fn main() {
 ```
 
 `CpuiCardSystems::Layout` runs before the plugin's exclusive `Sync` step, which
-creates, resizes or drops the backing when the card list changes.
+creates, drops or relayouts the card surface when the card list changes.
 `CpuiCardSystems::Drive` runs after it, so layout changes and drawing can happen
 in the same frame.
 
@@ -123,9 +126,12 @@ Inside the UI closure, `CpuiCardFrame` gives you:
 - `frame.window`: the window size.
 
 A full-screen dialog is just a card covering the window, placed last in the
-list. The plugin rebuilds the backing and card images when the card list, window
-size or effective scale changes. Cards are Bevy UI nodes with
-`GlobalZIndex(config.z_index + index)`.
+list. The CPUI context, the backing and the card textures are rebuilt only when
+the window, the effective scale, a creation-time `CpuiCardsConfig` field
+(`margin`, `dense_threshold`, `theme`, `z_index`, `pickable`) or the backing
+rectangle changes. A card list change that keeps the same backing relayouts the
+existing nodes and textures in place, so focus, scroll positions and open popups
+survive. Cards are Bevy UI nodes with `GlobalZIndex(config.z_index + index)`.
 
 ## Input
 
@@ -140,7 +146,8 @@ size or effective scale changes. Cards are Bevy UI nodes with
   so hovering does not steal application shortcuts; text fields still receive
   keys through text focus.
 - Keyboard events are drained even when CPUI does not own the keyboard, so they
-  are not replayed later.
+  are not replayed later. With `idle_skip` on, skipped frames still drain
+  keyboard and IME messages and keep `CpuiCardInputState` current.
 - CPUI copy/cut text is written to the system clipboard; Ctrl/Cmd+V pastes the
   clipboard's text. Bevy's `system_clipboard` feature is enabled.
 - The window input method is enabled while CPUI reports text focus, and the
@@ -166,15 +173,40 @@ CPUI reports `FrameOutput::damaged` (the damaged area in logical pixels) and
 keeps the previous snapshot when an offscreen frame is unchanged. The card
 surface uses it as a coarse gate: when it is zero, no card is copied.
 
-When it is non-zero, the host compares each card's current snapshot pixels with
-a per-card copy from the previous frame. Only changed cards are converted from
-premultiplied `0xAARRGGBB` to straight BGRA and uploaded. The update granularity
-is the card, not a damage rectangle: a change inside a large card re-uploads
-that card, and a full-window card (a dialog) is compared and uploaded in full
-when it changes.
+When it is non-zero, the host compares each visible card's current snapshot
+pixels with a per-card copy from the previous frame and finds the bounding box
+of the pixels that differ. Only that rectangle is converted from premultiplied
+`0xAARRGGBB` to straight BGRA and written into the card's GPU texture; cards
+hidden under a window-sized card are skipped. A rectangle that covers most of
+its card, a card whose pixel size changed and the first frame after creation
+take the whole-image path instead, which re-uploads that card through
+`Assets<Image>`.
 
-The flat surface keeps its original whole-snapshot `dirty_bounds` diff and
-bounding-box upload.
+The flat surface diffs its whole snapshot the same way: the transparent overlay
+and the opaque panel both upload the changed bounding box and fall back to a
+whole-image update past a share of the surface. CPUI's declared damage
+short-circuits the diff when it already covers most of the surface. The panel
+and the cards keep separate patch batches, so both surfaces can be active in
+one app.
+
+### Idle frames
+
+`CpuiCardsConfig::idle_skip` (default `false`) also skips `Context::frame`
+itself. A frame is still drawn for input, pointer movement over a card, a CPUI
+hover change, a repaint or timed redraw request, a card layout change, or a
+marked `CpuiCardDirty`. The flag is independent of the panel's `CpuiDirty`:
+
+```rust
+fn wake_cards(dirty: Res<CpuiCardDirty>) {
+    dirty.mark();
+}
+```
+
+Skipped frames still drain keyboard and IME messages, poll the clipboard and
+update `CpuiCardInputState`. Typed text, IME commits and completed pastes force
+a frame themselves, so they are never buffered across a skip. With `idle_skip`
+on, the UI closure must not read a clock or other state the plugin cannot see:
+call `CpuiCardDirty::mark()` when that state changes, or leave `idle_skip` off.
 
 ## Configuration
 
@@ -189,6 +221,7 @@ bounding-box upload.
 | `z_index` | `10` | Base z-index of the card nodes. |
 | `pickable` | `true` | Block Bevy picking over each whole card rectangle. |
 | `keyboard_over_pointer` | `true` | Forward keys while hovering, not only on text focus. |
+| `idle_skip` | `false` | Skip CPUI frames while the cards are idle; see Change detection. |
 
 `CpuiCardTarget` selects a non-primary window and an explicit UI camera:
 
@@ -236,23 +269,33 @@ The crate still contains the earlier `CpuiPlugin` API: an opaque panel
 (`CpuiSurface::Panel`) or a transparent full-window overlay
 (`CpuiSurface::FullWindow`), driven by a `cpui::App` implementation. The
 examples no longer use it; `CpuiCardsPlugin` is the recommended embedding. Both
-APIs share `convert`; the flat path keeps the original full-image diff and
-bounding-box upload.
+APIs share `convert` and the patch pipeline; the flat path diffs its own
+snapshot, uploads the changed bounding box and can skip idle frames with
+`CpuiConfig::idle_skip` (or `CPUI_IDLE_SKIP=1`).
 
 ## Limits
 
 - CPUI rasterizes on the CPU. A full-window redraw is cheap at panel sizes but
   costs tens of milliseconds at 4K; draw a dialog scrim in Bevy/GPU for a
   production 4K editor.
-- Card updates are per card, not per changed rectangle. A full-window card is
-  scanned and uploaded in full when it changes.
-- A card/window/scale/config change rebuilds the CPUI context and card textures;
-  open menus, focus, scroll and transient UI state are lost during the rebuild.
+- Each visible card is still compared in full against its previous copy; only
+  the upload is narrowed to the dirty rectangle. A full-window card is scanned
+  in full whenever CPUI reports damage.
+- A window, effective-scale, creation-config or backing change rebuilds the
+  CPUI context and card textures; open menus, focus, scroll and transient UI
+  state are lost during the rebuild. A card list change that keeps the backing
+  relayouts instead. `keyboard_over_pointer` and `idle_skip` are read every
+  frame and never rebuild.
 - Card picking covers the whole rectangle; there is no per-pixel alpha hit test.
   Set `CpuiCardsConfig::pickable = false` when another layer should receive the
   pointer.
 - The card target does not install a CPUI waker; use `WinitSettings::continuous`
-  for tooltips/transitions in a low-power or reactive window.
+  for tooltips/transitions in a low-power or reactive window. With `idle_skip`
+  on, also call `CpuiCardDirty::mark()` from your own waker or background task.
+- With `idle_skip` on, state the plugin cannot observe (a clock, a finished
+  background job, a resource read only inside the closure) freezes the card
+  surface until something marks `CpuiCardDirty` or a frame is drawn for another
+  reason. Leave `idle_skip` off for such UIs.
 - No custom font configuration for transparent card targets; CPUI uses the
   platform fonts.
 - No multiple CPUI windows, file drag-and-drop, file dialogs or accessibility
@@ -266,8 +309,8 @@ bounding-box upload.
 | Rendering | egui tessellates, Bevy draws meshes on the GPU | CPUI rasterizes on the CPU, Bevy uploads textures |
 | GPU cost | UI vertices every frame | one textured quad per card |
 | CPU cost | low | bounded by CPUI build/layout/raster; unchanged cards are not uploaded |
-| Bandwidth | small vertex buffers | a changed card is copied in full; unchanged cards upload nothing |
-| Idle | UI paint still runs | CPUI skips unchanged raster; the host skips unchanged cards |
+| Bandwidth | small vertex buffers | the dirty rectangle of a changed card; unchanged cards upload nothing |
+| Idle | UI paint still runs | CPUI skips unchanged raster; the host skips unchanged cards and, with `idle_skip`, whole frames |
 | Alpha / overlay | transparent | per-card straight alpha; cards can float over a 3D scene |
 | Maturity | mature | CPUI 0.1.4, young API |
 | Widgets | immediate-mode basics | 40+ desktop widgets, CJK/IME-oriented |

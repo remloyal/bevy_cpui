@@ -34,6 +34,12 @@
 //! (menus, tooltips, dialogs) need a full-window card. [`CpuiCardTarget`]
 //! selects a non-primary window and/or an explicit UI camera.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Instant;
+
 use bevy::asset::RenderAssetUsages;
 use bevy::clipboard::{Clipboard, ClipboardRead};
 use bevy::ecs::system::{NonSendMut, SystemParam};
@@ -50,6 +56,10 @@ use bevy::ui::{GlobalZIndex, UiTargetCamera};
 use bevy::window::{CursorIcon, Ime, PrimaryWindow, SystemCursorIcon};
 
 use crate::convert;
+use crate::render::{
+    CpuiPatch, CpuiPatchItem, FULL_UPDATE_PERCENT, register_patch_pipeline,
+    straight_bgra as straight_bgra_pixel,
+};
 
 /// A card's logical rectangle in window pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -100,6 +110,15 @@ pub struct CpuiCardsConfig {
     /// Disable this for HUD cards so hovering does not steal application
     /// shortcuts; text fields still receive keys through text focus.
     pub keyboard_over_pointer: bool,
+    /// Skip `Context::frame` while the cards are settled and nothing changed.
+    ///
+    /// Input, pointer movement over a card, a CPUI hover change, a repaint or
+    /// timed redraw request, a card layout change and a marked
+    /// [`CpuiCardDirty`] still force a frame. Leave this off when the UI
+    /// closure reads a clock or another state the plugin cannot see changing:
+    /// with it on, call [`CpuiCardDirty::mark`] when that state changes, or the
+    /// interface stops updating.
+    pub idle_skip: bool,
 }
 
 impl Default for CpuiCardsConfig {
@@ -112,6 +131,7 @@ impl Default for CpuiCardsConfig {
             z_index: 10,
             pickable: true,
             keyboard_over_pointer: true,
+            idle_skip: false,
         }
     }
 }
@@ -148,6 +168,30 @@ pub struct CpuiCardInputState {
     pub modal: bool,
 }
 
+/// Marks the card surface dirty from any system or thread.
+///
+/// This flag is independent of the panel's [`CpuiDirty`](crate::CpuiDirty):
+/// the two surfaces have separate backings and render paths, so marking one
+/// must not force a frame on the other. Mark it when state read by the UI
+/// closure changes and [`CpuiCardsConfig::idle_skip`] is on; with idle
+/// skipping off, frames are drawn anyway.
+#[derive(Resource, Clone, Default)]
+pub struct CpuiCardDirty(Arc<AtomicBool>);
+
+impl CpuiCardDirty {
+    pub fn mark(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take(&self) -> bool {
+        self.0.swap(false, Ordering::AcqRel)
+    }
+}
+
 /// Where a card frame is drawn: its backing rectangle and the window size.
 #[derive(Clone, Copy, Debug)]
 pub struct CpuiCardFrame {
@@ -167,6 +211,7 @@ pub struct CpuiCardContext<'w, 's> {
     layout: Res<'w, CpuiCardLayout>,
     input: ResMut<'w, CpuiCardInputState>,
     config: Res<'w, CpuiCardsConfig>,
+    dirty: Res<'w, CpuiCardDirty>,
     target: Option<Res<'w, CpuiCardTarget>>,
     commands: Commands<'w, 's>,
     windows: Query<'w, 's, (Entity, &'static mut Window, Option<&'static CursorIcon>)>,
@@ -178,6 +223,7 @@ pub struct CpuiCardContext<'w, 's> {
     ime: MessageReader<'w, 's, Ime>,
     clipboard: Option<ResMut<'w, Clipboard>>,
     images: ResMut<'w, Assets<Image>>,
+    patch: ResMut<'w, CpuiPatch>,
 }
 
 /// A `'static` adapter around a closure borrowed from the host's system.
@@ -229,6 +275,60 @@ fn drain_input(
     for _ in ime.read() {}
 }
 
+/// Puts back the cursor the host had before CPUI replaced it.
+///
+/// Called once the pointer leaves the cards and no button is held; a skipped
+/// frame still ends CPUI's ownership of the cursor.
+fn restore_saved_cursor(
+    commands: &mut Commands,
+    runtime: &mut CpuiCardsRuntime,
+    window_entity: Entity,
+) {
+    let Some(saved) = runtime.cursor_saved.take() else {
+        return;
+    };
+    match saved {
+        Some(icon) => {
+            commands.entity(window_entity).insert(icon);
+        }
+        None => {
+            commands.entity(window_entity).remove::<CursorIcon>();
+        }
+    }
+    runtime.cursor = None;
+}
+
+/// Host-side reasons to draw a card frame even when CPUI is settled.
+#[derive(Clone, Copy, Default)]
+struct CardFrameSignals {
+    /// CPUI-relevant input changed, including text buffered from a skipped frame.
+    input_dirty: bool,
+    /// The pointer moved over a card, or a drag is in flight.
+    pointer_dirty: bool,
+    /// A different widget (or scroll area) is under the pointer.
+    hover_changed: bool,
+    /// A fresh runtime or a card layout change needs a frame.
+    forced: bool,
+    /// `CpuiCardDirty` was marked.
+    external_dirty: bool,
+    /// The previous CPUI frame asked to be drawn again.
+    last_repaint: bool,
+    /// A timed redraw requested by CPUI is due.
+    wake_due: bool,
+}
+
+impl CardFrameSignals {
+    fn needs_frame(self) -> bool {
+        self.input_dirty
+            || self.pointer_dirty
+            || self.hover_changed
+            || self.forced
+            || self.external_dirty
+            || self.last_repaint
+            || self.wake_due
+    }
+}
+
 impl CpuiCardContext<'_, '_> {
     /// Draws one CPUI frame for the current card layout.
     ///
@@ -241,6 +341,7 @@ impl CpuiCardContext<'_, '_> {
             layout,
             input,
             config,
+            dirty,
             target,
             commands,
             windows,
@@ -252,6 +353,7 @@ impl CpuiCardContext<'_, '_> {
             ime,
             clipboard,
             images,
+            patch,
         } = self;
         let Some(runtime) = runtime.as_deref_mut() else {
             drain_input(keyboard, ime);
@@ -303,6 +405,10 @@ impl CpuiCardContext<'_, '_> {
         if inside && let Some(point) = local {
             runtime.last_pointer = Some((point.x, point.y));
         }
+        // The local drag anchor above is not a window position, so movement is
+        // detected against the cursor itself.
+        let pointer_moved = cursor != runtime.last_cursor;
+        runtime.last_cursor = cursor;
 
         let left = MouseButton::Left;
         let was_down = runtime.primary_down;
@@ -360,12 +466,14 @@ impl CpuiCardContext<'_, '_> {
         cpui_input.command = modifiers.command(convert::APPLE);
 
         // A fast clipboard read may finish later.
+        let mut paste_completed = false;
         let mut reads = std::mem::take(&mut runtime.pending_paste);
         for mut read in reads.drain(..) {
             if let Some(result) = read.poll_result() {
                 if let Ok(text) = result
                     && runtime.text_focus
                 {
+                    paste_completed = true;
                     cpui_input.text.push_str(&text);
                 }
             } else {
@@ -402,6 +510,7 @@ impl CpuiCardContext<'_, '_> {
                     let mut read = clipboard.fetch_text();
                     if let Some(result) = read.poll_result() {
                         if let Ok(text) = result {
+                            paste_completed = true;
                             cpui_input.text.push_str(&text);
                         }
                     } else {
@@ -413,7 +522,7 @@ impl CpuiCardContext<'_, '_> {
             match shortcut.and_then(|shortcut| convert::editing(shortcut, convert::APPLE)) {
                 Some(key) => {
                     if !event.repeat || convert::repeats(key) {
-                        cpui_input.keys.push(key);
+                        cpui_input.push_key(key);
                     }
                     if key == cpui::Key::Space {
                         cpui_input.text.push(' ');
@@ -430,6 +539,9 @@ impl CpuiCardContext<'_, '_> {
             }
         }
 
+        // Preedit changes have to force a frame too: clearing the composition
+        // on a commit or disable leaves stale glyphs otherwise.
+        let mut ime_dirty = false;
         for event in ime.read() {
             let event_window = match event {
                 Ime::Preedit { window, .. }
@@ -444,10 +556,12 @@ impl CpuiCardContext<'_, '_> {
                 Ime::Preedit { value, cursor, .. } => {
                     runtime.preedit.clone_from(value);
                     runtime.preedit_cursor = *cursor;
+                    ime_dirty = true;
                 }
                 Ime::Commit { value, .. } => {
                     runtime.preedit.clear();
                     runtime.preedit_cursor = None;
+                    ime_dirty = true;
                     if runtime.text_focus {
                         cpui_input.text.push_str(value);
                     }
@@ -456,6 +570,7 @@ impl CpuiCardContext<'_, '_> {
                 Ime::Disabled { .. } => {
                     runtime.preedit.clear();
                     runtime.preedit_cursor = None;
+                    ime_dirty = true;
                 }
             }
         }
@@ -467,12 +582,63 @@ impl CpuiCardContext<'_, '_> {
         cpui_input.preedit_cursor = runtime.preedit_cursor;
         runtime.ctx.input = cpui_input;
 
+        // Taken only after the runtime and window resolved above, so an early
+        // return cannot swallow a mark that a later frame should see.
+        let external_dirty = dirty.take();
+        let input_dirty = runtime.ctx.input.pressed
+            || runtime.ctx.input.released
+            || runtime.ctx.input.secondary
+            || runtime.ctx.input.scroll != 0.0
+            || runtime.ctx.input.scroll_x != 0.0
+            || !runtime.ctx.input.keys.is_empty()
+            || !runtime.ctx.input.text.is_empty()
+            || !runtime.ctx.input.shortcuts.is_empty()
+            || !runtime.ctx.input.preedit.is_empty()
+            || runtime.pending_release
+            || ime_dirty
+            || paste_completed;
+        let pointer_dirty = pointer_moved
+            && (pointer_over
+                || input.pointer_over_card
+                || runtime.ctx.input.down
+                || runtime.primary_down);
+        let needs_frame = !config.idle_skip
+            || CardFrameSignals {
+                input_dirty,
+                pointer_dirty,
+                // Hover only changes when the pointer moves; scanning the hit
+                // lists on every idle frame would cost more than it saves.
+                hover_changed: pointer_moved && runtime.ctx.hover_changed(),
+                forced: runtime.force_frame || layout.cards != runtime.cards,
+                external_dirty,
+                last_repaint: runtime.last_repaint,
+                wake_due: runtime.last_wake.is_some_and(|wake| Instant::now() >= wake),
+            }
+            .needs_frame();
+        if !needs_frame {
+            // Nothing CPUI can see changed: keep the host-side state in sync
+            // without running the UI closure or touching the card textures.
+            // Keyboard and IME messages were already drained while the input
+            // above was built; text, IME commits and completed pastes force a
+            // frame themselves, so nothing has to be buffered here.
+            input.pointer_over_card = pointer_over;
+            input.text_focus = runtime.text_focus;
+            input.modal = modal;
+            if !pointer_over && !runtime.primary_down {
+                restore_saved_cursor(commands, runtime, window_entity);
+            }
+            return;
+        }
+
         let frame = CpuiCardFrame {
             backing: runtime.backing,
             window: Vec2::new(window.width(), window.height()),
         };
         let mut app = ScopedApp::new(&mut draw, frame);
         let output = runtime.ctx.frame(&mut runtime.target, &mut app);
+        runtime.last_repaint = output.repaint;
+        runtime.last_wake = output.wake;
+        runtime.force_frame = false;
 
         runtime.text_focus = output.ime;
         if output.ime && !window.ime_enabled {
@@ -504,23 +670,15 @@ impl CpuiCardContext<'_, '_> {
                     .insert(CursorIcon::System(icon));
                 runtime.cursor = Some(icon);
             }
-        } else if runtime.cursor_saved.is_some() {
-            match runtime.cursor_saved.take().flatten() {
-                Some(icon) => {
-                    commands.entity(window_entity).insert(icon);
-                }
-                None => {
-                    commands.entity(window_entity).remove::<CursorIcon>();
-                }
-            }
-            runtime.cursor = None;
+        } else {
+            restore_saved_cursor(commands, runtime, window_entity);
         }
 
         input.pointer_over_card = pointer_over;
         input.text_focus = output.ime;
         input.modal = modal;
 
-        update_card_images(runtime, &output, images);
+        update_card_images(runtime, &output, images, patch);
     }
 }
 
@@ -541,8 +699,10 @@ impl CpuiCardsPlugin {
 impl Plugin for CpuiCardsPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(self.config.clone());
+        register_patch_pipeline(app);
         app.init_resource::<CpuiCardLayout>();
         app.init_resource::<CpuiCardInputState>();
+        app.init_resource::<CpuiCardDirty>();
         app.configure_sets(
             Update,
             (
@@ -580,6 +740,8 @@ struct CpuiCardsRuntime {
     card_nodes: Vec<Entity>,
     card_images: Vec<Handle<Image>>,
     card_last: Vec<Vec<u32>>,
+    /// Reusable BGRA buffer for one card's dirty rectangle.
+    card_patch_data: Vec<u8>,
     last_pointer: Option<(f32, f32)>,
     preedit: String,
     preedit_cursor: Option<(usize, usize)>,
@@ -590,6 +752,14 @@ struct CpuiCardsRuntime {
     ime_owned: bool,
     cursor: Option<SystemCursorIcon>,
     cursor_saved: Option<Option<CursorIcon>>,
+    /// Window-space cursor from the previous frame, for movement detection.
+    last_cursor: Option<Vec2>,
+    /// Draw the next frame even when no input or CPUI state asks for it.
+    force_frame: bool,
+    /// The previous CPUI frame asked to be drawn again.
+    last_repaint: bool,
+    /// A timed redraw requested by CPUI.
+    last_wake: Option<Instant>,
 }
 
 fn window_info(world: &mut World) -> Option<(Entity, f32, f32, f32)> {
@@ -651,6 +821,86 @@ fn card_pixels(card: CpuiCardRect, backing: CpuiCardRect, scale: f32) -> (u32, u
     (x, y, w, h)
 }
 
+/// Whether two rectangles differ by more than the card layout tolerance.
+fn rect_differs(a: CpuiCardRect, b: CpuiCardRect) -> bool {
+    (a.x - b.x).abs() > 0.01
+        || (a.y - b.y).abs() > 0.01
+        || (a.w - b.w).abs() > 0.01
+        || (a.h - b.h).abs() > 0.01
+}
+
+/// Cards that need a fresh texture because their pixel size changed. Cards
+/// past the end of the previous list are new and need one as well.
+fn cards_with_new_pixels(
+    old_cards: &[CpuiCardRect],
+    cards: &[CpuiCardRect],
+    backing: CpuiCardRect,
+    scale: f32,
+) -> Vec<bool> {
+    cards
+        .iter()
+        .enumerate()
+        .map(|(index, card)| match old_cards.get(index) {
+            Some(old) => {
+                let (_, _, old_w, old_h) = card_pixels(*old, backing, scale);
+                let (_, _, w, h) = card_pixels(*card, backing, scale);
+                (old_w, old_h) != (w, h)
+            }
+            None => true,
+        })
+        .collect()
+}
+
+/// Cards whose pixel crop moved or resized, including newly added ones. Their
+/// pixel mirrors are cleared so the next frame refills the whole texture.
+///
+/// The crop is what the texture mirrors, so a logical rectangle that only
+/// jitters below one pixel keeps its mirror valid.
+fn cards_repositioned(
+    old_cards: &[CpuiCardRect],
+    cards: &[CpuiCardRect],
+    backing: CpuiCardRect,
+    scale: f32,
+) -> Vec<bool> {
+    cards
+        .iter()
+        .enumerate()
+        .map(|(index, card)| match old_cards.get(index) {
+            Some(old) => card_pixels(*old, backing, scale) != card_pixels(*card, backing, scale),
+            None => true,
+        })
+        .collect()
+}
+
+/// Cards hidden because a window-sized card already contains their pixels.
+fn hidden_cards(cards: &[CpuiCardRect], window: Vec2) -> Vec<bool> {
+    let covering = covering_card(cards, window);
+    cards
+        .iter()
+        .enumerate()
+        .map(|(index, _)| covering.is_some_and(|covering| covering != index))
+        .collect()
+}
+
+/// Whether every card that needs a mirror has one.
+///
+/// Cards hidden under a window-sized card are never updated, so their mirrors
+/// stay empty and must not keep the unchanged-frame gate open.
+fn mirrors_ready(card_last: &[Vec<u32>], covering: Option<usize>) -> bool {
+    card_last.iter().enumerate().all(|(index, pixels)| {
+        covering.is_some_and(|covering| covering != index) || !pixels.is_empty()
+    })
+}
+
+/// Whether a card's previous pixel mirror still describes its texture.
+///
+/// A hidden card is not updated while a window-sized card covers it, so its
+/// mirror is dropped; when it becomes visible again the empty mirror forces a
+/// full refill even on a frame CPUI reports as unchanged.
+fn keep_card_mirror(repositioned: bool, new_pixels: bool, hidden: bool) -> bool {
+    !(repositioned || new_pixels || hidden)
+}
+
 fn empty_image(width: u32, height: u32) -> Image {
     let width = width.max(1);
     let height = height.max(1);
@@ -669,25 +919,13 @@ fn empty_image(width: u32, height: u32) -> Image {
     image
 }
 
-fn straight_bgra_pixel(pixel: u32) -> [u8; 4] {
-    let a = (pixel >> 24) & 0xff;
-    let (r, g, b) = ((pixel >> 16) & 0xff, (pixel >> 8) & 0xff, pixel & 0xff);
-    let channel = |c: u32| {
-        if a == 0 {
-            0
-        } else if a == 255 {
-            c as u8
-        } else {
-            ((c * 255 + a / 2) / a).min(255) as u8
-        }
-    };
-    [channel(b), channel(g), channel(r), a as u8]
-}
-
 fn straight_bgra(pixels: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(pixels.len() * 4);
-    for &pixel in pixels {
-        out.extend_from_slice(&straight_bgra_pixel(pixel));
+    let mut out = vec![0; pixels.len() * 4];
+    {
+        let (chunks, _) = out.as_chunks_mut::<4>();
+        for (chunk, &pixel) in chunks.iter_mut().zip(pixels) {
+            chunk.copy_from_slice(&straight_bgra_pixel(pixel));
+        }
     }
     out
 }
@@ -714,6 +952,78 @@ fn copy_snapshot_pixels(
         out[target..target + cols].copy_from_slice(&snapshot.pixels[source..source + cols]);
     }
     out
+}
+
+fn spawn_card_node(
+    world: &mut World,
+    card: CpuiCardRect,
+    image: &Handle<Image>,
+    index: usize,
+    config: &CpuiCardsConfig,
+    camera: Option<Entity>,
+    hidden: bool,
+) -> Entity {
+    let mut entity = world.spawn((
+        ImageNode::new(image.clone()).with_mode(NodeImageMode::Stretch),
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(card.x),
+            top: px(card.y),
+            width: px(card.w),
+            height: px(card.h),
+            ..default()
+        },
+        GlobalZIndex(config.z_index + index as i32),
+    ));
+    entity.insert(if config.pickable {
+        Pickable::default()
+    } else {
+        Pickable::IGNORE
+    });
+    if let Some(camera) = camera {
+        entity.insert(UiTargetCamera(camera));
+    }
+    if hidden {
+        entity.insert(Visibility::Hidden);
+    }
+    entity.id()
+}
+
+/// Points an existing card node at a new rectangle, image and camera without
+/// replacing the entity, so its UI node keeps its identity.
+fn update_card_node(
+    world: &mut World,
+    entity: Entity,
+    card: CpuiCardRect,
+    image: &Handle<Image>,
+    z_index: i32,
+    camera: Option<Entity>,
+    hidden: bool,
+) {
+    if let Some(mut node) = world.get_mut::<Node>(entity) {
+        node.position_type = PositionType::Absolute;
+        node.left = px(card.x);
+        node.top = px(card.y);
+        node.width = px(card.w);
+        node.height = px(card.h);
+    }
+    if let Some(mut image_node) = world.get_mut::<ImageNode>(entity) {
+        image_node.image = image.clone();
+    }
+    let Ok(mut entity) = world.get_entity_mut(entity) else {
+        return;
+    };
+    entity.insert(GlobalZIndex(z_index));
+    if let Some(camera) = camera {
+        entity.insert(UiTargetCamera(camera));
+    } else {
+        entity.remove::<UiTargetCamera>();
+    }
+    entity.insert(if hidden {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    });
 }
 
 fn create_runtime(
@@ -745,35 +1055,18 @@ fn create_runtime(
         }
     }
 
-    // A full-window card already contains the cards below it in its texture.
-    // Hide those nodes so they are not blended into the same pixels twice.
-    let covering = covering_card(&cards, window);
+    let hidden = hidden_cards(&cards, window);
     let mut card_nodes = Vec::new();
     for (index, (card, image)) in cards.iter().zip(card_images.iter()).enumerate() {
-        let mut entity = world.spawn((
-            ImageNode::new(image.clone()).with_mode(NodeImageMode::Stretch),
-            Node {
-                position_type: PositionType::Absolute,
-                left: px(card.x),
-                top: px(card.y),
-                width: px(card.w),
-                height: px(card.h),
-                ..default()
-            },
-            GlobalZIndex(config.z_index + index as i32),
+        card_nodes.push(spawn_card_node(
+            world,
+            *card,
+            image,
+            index,
+            config,
+            camera,
+            hidden[index],
         ));
-        entity.insert(if config.pickable {
-            Pickable::default()
-        } else {
-            Pickable::IGNORE
-        });
-        if let Some(camera) = camera {
-            entity.insert(UiTargetCamera(camera));
-        }
-        if covering.is_some_and(|covering| covering != index) {
-            entity.insert(Visibility::Hidden);
-        }
-        card_nodes.push(entity.id());
     }
 
     Some(CpuiCardsRuntime {
@@ -786,6 +1079,7 @@ fn create_runtime(
         camera,
         config: config.clone(),
         card_last: cards.iter().map(|_| Vec::new()).collect(),
+        card_patch_data: Vec::new(),
         cards,
         card_nodes,
         card_images,
@@ -799,7 +1093,115 @@ fn create_runtime(
         ime_owned: false,
         cursor: None,
         cursor_saved: None,
+        last_cursor: None,
+        force_frame: true,
+        last_repaint: false,
+        last_wake: None,
     })
+}
+
+/// Applies a new card list to the existing runtime.
+///
+/// The backing rectangle is unchanged, so the offscreen and the CPUI context
+/// are reused; focus, scroll positions and open popups survive the relayout.
+fn relayout_cards(
+    world: &mut World,
+    runtime: &mut CpuiCardsRuntime,
+    cards: Vec<CpuiCardRect>,
+    config: &CpuiCardsConfig,
+    camera: Option<Entity>,
+) {
+    let backing = runtime.backing;
+    let scale = runtime.scale;
+    let old_cards = std::mem::take(&mut runtime.cards);
+    let old_nodes = std::mem::take(&mut runtime.card_nodes);
+    let old_images = std::mem::take(&mut runtime.card_images);
+    let mut old_last = std::mem::take(&mut runtime.card_last);
+
+    let new_pixels = cards_with_new_pixels(&old_cards, &cards, backing, scale);
+    let repositioned = cards_repositioned(&old_cards, &cards, backing, scale);
+    let hidden = hidden_cards(&cards, runtime.window);
+
+    // Reuse textures whose pixel size did not change and drop the rest.
+    let mut card_images = Vec::with_capacity(cards.len());
+    {
+        let mut images = world.resource_mut::<Assets<Image>>();
+        for (index, card) in cards.iter().enumerate() {
+            let image = match old_images.get(index) {
+                Some(image) if !new_pixels[index] => image.clone(),
+                _ => {
+                    let (_, _, w, h) = card_pixels(*card, backing, scale);
+                    images.add(empty_image(w, h))
+                }
+            };
+            card_images.push(image);
+        }
+        for (index, image) in old_images.iter().enumerate() {
+            if index >= cards.len() || new_pixels[index] {
+                images.remove(image);
+            }
+        }
+    }
+
+    let mut card_nodes = Vec::with_capacity(cards.len());
+    for (index, card) in cards.iter().enumerate() {
+        let reused = old_nodes
+            .get(index)
+            .copied()
+            .filter(|entity| world.get_entity(*entity).is_ok());
+        let node = match reused {
+            Some(node) => {
+                update_card_node(
+                    world,
+                    node,
+                    *card,
+                    &card_images[index],
+                    config.z_index + index as i32,
+                    camera,
+                    hidden[index],
+                );
+                node
+            }
+            None => spawn_card_node(
+                world,
+                *card,
+                &card_images[index],
+                index,
+                config,
+                camera,
+                hidden[index],
+            ),
+        };
+        card_nodes.push(node);
+    }
+    for node in old_nodes.iter().skip(cards.len()) {
+        if world.get_entity(*node).is_ok() {
+            world.despawn(*node);
+        }
+    }
+
+    // A repositioned, resized or hidden card may overlap stale offscreen pixels;
+    // mirror the whole texture on the next frame instead of diffing against the
+    // old crop. Dropping a hidden card's mirror also makes unhiding it refill.
+    let mut card_last = Vec::with_capacity(cards.len());
+    for index in 0..cards.len() {
+        let last = if keep_card_mirror(repositioned[index], new_pixels[index], hidden[index]) {
+            old_last
+                .get_mut(index)
+                .map(std::mem::take)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        card_last.push(last);
+    }
+
+    runtime.cards = cards;
+    runtime.card_nodes = card_nodes;
+    runtime.card_images = card_images;
+    runtime.card_last = card_last;
+    // The offscreen still holds the previous layout: draw even when idle.
+    runtime.force_frame = true;
 }
 
 fn teardown(world: &mut World) {
@@ -834,6 +1236,11 @@ fn teardown(world: &mut World) {
     for handle in &runtime.card_images {
         images.remove(handle);
     }
+    // Pending patches target textures that no longer exist; dropping them avoids
+    // a render-world retry that can never succeed.
+    if let Some(mut patch) = world.get_resource_mut::<CpuiPatch>() {
+        patch.cards.clear();
+    }
 }
 
 fn creation_config_changed(runtime: &CpuiCardsRuntime, config: &CpuiCardsConfig) -> bool {
@@ -844,7 +1251,7 @@ fn creation_config_changed(runtime: &CpuiCardsRuntime, config: &CpuiCardsConfig)
         || runtime.config.pickable != config.pickable
 }
 
-/// Creates, resizes and tears down the lazy card runtime.
+/// Creates, relayouts and tears down the lazy card runtime.
 fn sync_cards(world: &mut World) {
     let cards = world.resource::<CpuiCardLayout>().cards.clone();
     let Some((window_entity, width, height, window_scale)) = window_info(world) else {
@@ -862,14 +1269,17 @@ fn sync_cards(world: &mut World) {
         .get_resource::<CpuiCardTarget>()
         .and_then(|target| target.camera);
 
+    // Only a window, scale or backing change needs a new context: the
+    // offscreen owns a font system and cannot be resized. Layout changes
+    // within the same backing just move the existing card nodes.
     let rebuild = match world.get_non_send::<CpuiCardsRuntime>() {
         None => true,
         Some(runtime) => {
-            runtime.cards != cards
-                || runtime.window_entity != window_entity
+            runtime.window_entity != window_entity
                 || (runtime.window - window).abs().max_element() > 0.01
                 || (runtime.scale - scale).abs() > 1e-4
                 || creation_config_changed(runtime, &config)
+                || rect_differs(backing_for(&cards, window, &config), runtime.backing)
         }
     };
     if rebuild {
@@ -882,27 +1292,145 @@ fn sync_cards(world: &mut World) {
         return;
     }
 
-    let camera_changed = world
-        .get_non_send::<CpuiCardsRuntime>()
-        .is_some_and(|runtime| runtime.camera != camera);
-    if camera_changed {
-        let nodes = world
-            .get_non_send::<CpuiCardsRuntime>()
-            .map(|runtime| runtime.card_nodes.clone())
-            .unwrap_or_default();
-        for node in nodes {
-            if world.get_entity(node).is_err() {
+    let Some(mut runtime) = world.remove_non_send::<CpuiCardsRuntime>() else {
+        return;
+    };
+    if runtime.cards != cards {
+        relayout_cards(world, &mut runtime, cards, &config, camera);
+    } else if runtime.camera != camera {
+        for node in &runtime.card_nodes {
+            if world.get_entity(*node).is_err() {
                 continue;
             }
-            let mut entity = world.entity_mut(node);
+            let mut entity = world.entity_mut(*node);
             if let Some(camera) = camera {
                 entity.insert(UiTargetCamera(camera));
             } else {
                 entity.remove::<UiTargetCamera>();
             }
         }
-        if let Some(mut runtime) = world.get_non_send_mut::<CpuiCardsRuntime>() {
-            runtime.camera = camera;
+    }
+    runtime.camera = camera;
+    world.insert_non_send(runtime);
+}
+
+/// Builds the patch that writes one card rectangle into the card's own texture.
+///
+/// `rect` is card-local: the target image is trimmed to the card, so the card's
+/// position inside the backing must not leak into the patch origin.
+fn card_patch_item(image: Handle<Image>, rect: (u32, u32, u32, u32), data: &[u8]) -> CpuiPatchItem {
+    let (x0, y0, x1, y1) = rect;
+    CpuiPatchItem {
+        image,
+        origin: UVec2::new(x0, y0),
+        size: UVec2::new(x1 - x0 + 1, y1 - y0 + 1),
+        data: Arc::from(data),
+    }
+}
+
+/// The pixels of one card row in `snapshot`, or an empty slice when the row is
+/// outside it. `copy_snapshot_pixels` pads those pixels with zeros.
+fn card_row(snapshot: &cpui::Snapshot, x: usize, y: usize, width: usize) -> &[u32] {
+    let snapshot_width = snapshot.width as usize;
+    if y >= snapshot.height as usize || x >= snapshot_width {
+        return &[];
+    }
+    let len = width.min(snapshot_width - x);
+    &snapshot.pixels[y * snapshot_width + x..][..len]
+}
+
+/// First and last differing column in one row.
+///
+/// The part of `mirror` past `source` is compared against zero, which is how
+/// pixels outside the snapshot are padded.
+fn row_difference(mirror: &[u32], source: &[u32]) -> Option<(usize, usize)> {
+    let common = source.len().min(mirror.len());
+    let tail_changed = mirror[common..].iter().any(|&pixel| pixel != 0);
+    if &mirror[..common] == source && !tail_changed {
+        return None;
+    }
+    let mut first = None;
+    let mut last = 0;
+    for (index, (&mirror, &source)) in mirror[..common].iter().zip(source).enumerate() {
+        if mirror != source {
+            first.get_or_insert(index);
+            last = index;
+        }
+    }
+    for (index, &pixel) in mirror[common..].iter().enumerate() {
+        if pixel != 0 {
+            let index = common + index;
+            first.get_or_insert(index);
+            last = index;
+        }
+    }
+    first.map(|first| (first, last))
+}
+
+/// Bounding box of the pixels that differ between a card crop of `snapshot`
+/// and its mirror, in card-local pixels.
+///
+/// This is `dirty_bounds(&copy_snapshot_pixels(...), mirror, width)` without
+/// materializing the crop: a full-window card would otherwise copy several
+/// megabytes on every damaged frame just to compare them.
+fn card_dirty_bounds(
+    snapshot: &cpui::Snapshot,
+    mirror: &[u32],
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let width = width as usize;
+    let height = height as usize;
+    if width == 0 || height == 0 || mirror.len() != width * height {
+        return None;
+    }
+    let (mut top, mut bottom, mut left, mut right) = (None, 0, width, 0);
+    for row in 0..height {
+        let mirror_row = &mirror[row * width..(row + 1) * width];
+        let source = card_row(snapshot, x as usize, y as usize + row, width);
+        let Some((first, last)) = row_difference(mirror_row, source) else {
+            continue;
+        };
+        top.get_or_insert(row);
+        bottom = row;
+        left = left.min(first);
+        right = right.max(last);
+    }
+    top.map(|y0| (left as u32, y0 as u32, right as u32, bottom as u32))
+}
+
+/// Converts a card-local dirty rectangle from `snapshot` into tightly packed
+/// BGRA and updates the mirror rows in the same pass.
+fn write_card_rect(
+    data: &mut [u8],
+    mirror: &mut [u32],
+    snapshot: &cpui::Snapshot,
+    x: u32,
+    y: u32,
+    width: u32,
+    rect: (u32, u32, u32, u32),
+) {
+    let (x0, y0, x1, y1) = rect;
+    let width = width as usize;
+    let patch_width = (x1 - x0 + 1) as usize;
+    for row in y0..=y1 {
+        let source = card_row(
+            snapshot,
+            x as usize + x0 as usize,
+            y as usize + row as usize,
+            patch_width,
+        );
+        let start = row as usize * width + x0 as usize;
+        let mirror_row = &mut mirror[start..start + patch_width];
+        mirror_row[..source.len()].copy_from_slice(source);
+        mirror_row[source.len()..].fill(0);
+
+        let start = (row - y0) as usize * patch_width * 4;
+        let out = &mut data[start..start + patch_width * 4];
+        for (chunk, &pixel) in out.as_chunks_mut::<4>().0.iter_mut().zip(mirror_row.iter()) {
+            chunk.copy_from_slice(&straight_bgra_pixel(pixel));
         }
     }
 }
@@ -911,37 +1439,217 @@ fn update_card_images(
     runtime: &mut CpuiCardsRuntime,
     output: &cpui::FrameOutput,
     images: &mut Assets<Image>,
+    patch: &mut ResMut<CpuiPatch>,
 ) {
+    // Cards below a window-sized card are hidden: that card's texture already contains their
+    // pixels, so only it needs an update, and their mirrors stay empty.
+    let covering = covering_card(&runtime.cards, runtime.window);
     // CPUI reports no damaged area when the frame is unchanged. On the first
-    // frame the per-card mirrors are still empty, so they are filled even then.
-    if output.damaged <= 0.0 && runtime.card_last.iter().all(|pixels| !pixels.is_empty()) {
+    // frame the per-card mirrors are still empty, so they are filled even then;
+    // hidden cards never fill theirs and must not keep this gate open.
+    if output.damaged <= 0.0 && mirrors_ready(&runtime.card_last, covering) {
         return;
     }
     let snapshot = runtime.target.snapshot();
+    let mut items = Vec::new();
+    let mut full_upload = false;
     // Use the rectangles this frame was rendered with; a layout change is
     // picked up by `sync_cards` on the next frame.
     for i in 0..runtime.cards.len() {
-        let (x, y, w, h) = card_pixels(runtime.cards[i], runtime.backing, runtime.scale);
-        let pixels = copy_snapshot_pixels(snapshot, x, y, w, h);
-        if runtime.card_last[i] == pixels {
+        if covering.is_some_and(|covering| covering != i) {
             continue;
         }
-        if let Some(mut image) = images.get_mut(&runtime.card_images[i]) {
-            image.data = Some(straight_bgra(&pixels));
-            runtime.card_last[i] = pixels;
+        let (x, y, w, h) = card_pixels(runtime.cards[i], runtime.backing, runtime.scale);
+        let len = w as usize * h as usize;
+        // The CPU mirror and the diff base must both describe this card size;
+        // otherwise the next patch would write at the wrong stride.
+        let mirrored = runtime.card_last[i].len() == len
+            && images
+                .get(&runtime.card_images[i])
+                .and_then(|image| image.data.as_ref())
+                .is_some_and(|data| data.len() == len * 4);
+        if !mirrored {
+            let pixels = copy_snapshot_pixels(snapshot, x, y, w, h);
+            if let Some(mut image) = images.get_mut(&runtime.card_images[i]) {
+                image.data = Some(straight_bgra(&pixels));
+                runtime.card_last[i] = pixels;
+                full_upload = true;
+            }
+            continue;
         }
+        // Compare the snapshot directly instead of materializing the whole card:
+        // a full-window card would copy several megabytes every damaged frame.
+        let Some(rect) = card_dirty_bounds(snapshot, &runtime.card_last[i], x, y, w, h) else {
+            continue;
+        };
+        let bbox_area = u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1);
+        // A patch costs more per pixel than a full rewrite, so a large change is cheaper as a
+        // whole-image update.
+        if bbox_area * 100 >= len as u64 * FULL_UPDATE_PERCENT {
+            let pixels = copy_snapshot_pixels(snapshot, x, y, w, h);
+            if let Some(mut image) = images.get_mut(&runtime.card_images[i]) {
+                image.data = Some(straight_bgra(&pixels));
+                runtime.card_last[i] = pixels;
+                full_upload = true;
+            }
+            continue;
+        }
+
+        let (x0, y0, x1, y1) = rect;
+        let width = (x1 - x0 + 1) as usize;
+        let height = (y1 - y0 + 1) as usize;
+        // The patch buffer is tightly packed; `write_texture` accepts unaligned rows.
+        runtime.card_patch_data.clear();
+        runtime.card_patch_data.resize(width * height * 4, 0);
+        write_card_rect(
+            &mut runtime.card_patch_data,
+            &mut runtime.card_last[i],
+            snapshot,
+            x,
+            y,
+            w,
+            rect,
+        );
+
+        // Keep the CPU-side mirror current without marking the asset modified;
+        // a full asset update would re-upload the whole card.
+        if let Some(image) = images.get_mut_untracked(&runtime.card_images[i])
+            && let Some(mirror) = image.data.as_mut()
+        {
+            let mirror_stride = w as usize * 4;
+            let patch_stride = width * 4;
+            for (row, y) in (y0..=y1).enumerate() {
+                let start = y as usize * mirror_stride + x0 as usize * 4;
+                mirror[start..start + patch_stride].copy_from_slice(
+                    &runtime.card_patch_data[row * patch_stride..(row + 1) * patch_stride],
+                );
+            }
+        }
+
+        items.push(card_patch_item(
+            runtime.card_images[i].clone(),
+            rect,
+            &runtime.card_patch_data,
+        ));
+    }
+
+    if full_upload && !patch.cards.items.is_empty() {
+        // A full asset update replaces the whole texture; drop a batch the render
+        // world has not applied yet so stale pixels cannot land on top of it.
+        patch.cards.clear();
+    }
+    if !items.is_empty() {
+        patch.cards.send(items);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CpuiCardRect, backing_for, copy_snapshot_pixels, covering_card, union};
+    use super::{
+        CardFrameSignals, CpuiCardDirty, CpuiCardRect, backing_for, card_dirty_bounds,
+        card_patch_item, card_pixels, cards_repositioned, cards_with_new_pixels,
+        copy_snapshot_pixels, covering_card, hidden_cards, keep_card_mirror, mirrors_ready,
+        rect_differs, union, write_card_rect,
+    };
     use crate::cards::CpuiCardsConfig;
-    use bevy::math::Vec2;
+    use crate::render::{dirty_bounds, write_pixel_rect};
+    use bevy::asset::Handle;
+    use bevy::image::Image;
+    use bevy::math::{UVec2, Vec2};
     use cpui::Snapshot;
 
     fn card(x: f32, y: f32, w: f32, h: f32) -> CpuiCardRect {
         CpuiCardRect::new(x, y, w, h)
+    }
+
+    #[test]
+    fn card_dirty_bounds_matches_the_materialized_diff() {
+        let snapshot = Snapshot {
+            width: 5,
+            height: 4,
+            pixels: (0..20).map(|i| 0x1000_0000 | i).collect(),
+        };
+        let check = |x, y, w, h| {
+            let pixels = copy_snapshot_pixels(&snapshot, x, y, w, h);
+            assert_eq!(card_dirty_bounds(&snapshot, &pixels, x, y, w, h), None);
+
+            let mut changed = pixels.clone();
+            let at = (h as usize / 2) * w as usize + (w as usize / 2);
+            changed[at] = !changed[at];
+            assert_eq!(
+                card_dirty_bounds(&snapshot, &changed, x, y, w, h),
+                dirty_bounds(&changed, &pixels, w),
+                "crop ({x}, {y}, {w}, {h})"
+            );
+        };
+        check(0, 0, 5, 4);
+        check(2, 1, 3, 2);
+        // Runs past the snapshot's right and bottom edges.
+        check(4, 0, 4, 3);
+        check(4, 3, 4, 3);
+        // Entirely outside the snapshot: every padded pixel is zero.
+        check(9, 9, 2, 2);
+    }
+
+    #[test]
+    fn hidden_cards_do_not_keep_the_damage_gate_open() {
+        let mirrors = [Vec::new(), vec![1], Vec::new()];
+        // The middle card covers the window and is the only one with a mirror.
+        assert!(mirrors_ready(&mirrors, Some(1)));
+        assert!(!mirrors_ready(&mirrors, None));
+    }
+
+    #[test]
+    fn a_card_patch_matches_the_materialized_rectangle() {
+        let snapshot = Snapshot {
+            width: 6,
+            height: 5,
+            pixels: (0..30).map(|i| 0x8000_0000 | (i * 7)).collect(),
+        };
+        let (x, y, w, h) = (1, 1, 4, 3);
+        let rect = (1, 1, 3, 2);
+        let pixels = copy_snapshot_pixels(&snapshot, x, y, w, h);
+
+        // Start from a mirror that has stale pixels inside the dirty rectangle.
+        let mut mirror = pixels.clone();
+        for row in rect.1..=rect.3 {
+            for col in rect.0..=rect.2 {
+                mirror[row as usize * w as usize + col as usize] = 0xdead_beef;
+            }
+        }
+        let mut data = vec![0u8; 3 * 2 * 4];
+        write_card_rect(&mut data, &mut mirror, &snapshot, x, y, w, rect);
+
+        let mut expected = vec![0u8; 3 * 2 * 4];
+        write_pixel_rect(&mut expected, 3 * 4, 0, 0, &pixels, w as usize, rect);
+        assert_eq!(data, expected);
+        assert_eq!(mirror, pixels);
+    }
+
+    #[test]
+    fn a_card_patch_pads_pixels_past_the_snapshot() {
+        let snapshot = Snapshot {
+            width: 6,
+            height: 5,
+            pixels: (0..30).map(|i| 0x8000_0000 | (i * 7)).collect(),
+        };
+        let (x, y, w, h) = (4, 3, 3, 3);
+        let rect = (1, 0, 2, 2);
+        let pixels = copy_snapshot_pixels(&snapshot, x, y, w, h);
+
+        let mut mirror = pixels.clone();
+        for row in rect.1..=rect.3 {
+            for col in rect.0..=rect.2 {
+                mirror[row as usize * w as usize + col as usize] = 0xdead_beef;
+            }
+        }
+        let mut data = vec![0u8; 2 * 3 * 4];
+        write_card_rect(&mut data, &mut mirror, &snapshot, x, y, w, rect);
+
+        let mut expected = vec![0u8; 2 * 3 * 4];
+        write_pixel_rect(&mut expected, 2 * 4, 0, 0, &pixels, w as usize, rect);
+        assert_eq!(data, expected);
+        assert_eq!(mirror, pixels);
     }
 
     #[test]
@@ -969,6 +1677,19 @@ mod tests {
     }
 
     #[test]
+    fn card_patches_use_card_texture_coordinates() {
+        let backing = card(0.0, 0.0, 500.0, 500.0);
+        // The card sits 40 logical pixels into the backing.
+        let (x, y, ..) = card_pixels(card(40.0, 40.0, 100.0, 100.0), backing, 1.0);
+        assert_eq!((x, y), (40, 40));
+
+        let item = card_patch_item(Handle::<Image>::default(), (3, 5, 9, 11), &[0; 7 * 7 * 4]);
+        // The patch targets the card's own texture, so the backing offset must not be added.
+        assert_eq!(item.origin, UVec2::new(3, 5));
+        assert_eq!(item.size, UVec2::new(7, 7));
+    }
+
+    #[test]
     fn the_last_window_sized_card_is_the_visible_one() {
         let cards = [card(0.0, 0.0, 100.0, 100.0), card(0.0, 0.0, 1000.0, 1000.0)];
         assert_eq!(covering_card(&cards, Vec2::new(1000.0, 1000.0)), Some(1));
@@ -985,5 +1706,152 @@ mod tests {
         let dense = [card(0.0, 0.0, 1000.0, 1000.0)];
         let backing = backing_for(&dense, Vec2::new(1000.0, 1000.0), &config);
         assert_eq!(backing, card(0.0, 0.0, 1000.0, 1000.0));
+    }
+
+    #[test]
+    fn tiny_backing_changes_keep_the_runtime() {
+        let backing = card(10.0, 10.0, 100.0, 100.0);
+        assert!(!rect_differs(backing, card(10.005, 10.0, 100.0, 100.0)));
+        assert!(!rect_differs(backing, card(10.0, 10.0, 100.0, 99.995)));
+        assert!(rect_differs(backing, card(10.02, 10.0, 100.0, 100.0)));
+        assert!(rect_differs(backing, card(10.0, 10.0, 100.0, 100.02)));
+    }
+
+    #[test]
+    fn only_cards_that_resize_need_a_new_texture() {
+        let backing = card(0.0, 0.0, 500.0, 500.0);
+        let old = [
+            card(10.0, 10.0, 100.0, 50.0),
+            card(200.0, 200.0, 80.0, 80.0),
+        ];
+        let new = [
+            // Moved but same size: the texture is reused.
+            card(20.0, 10.0, 100.0, 50.0),
+            // Resized.
+            card(200.0, 200.0, 90.0, 80.0),
+            // Added.
+            card(300.0, 300.0, 10.0, 10.0),
+        ];
+        assert_eq!(
+            cards_with_new_pixels(&old, &new, backing, 1.0),
+            vec![false, true, true]
+        );
+    }
+
+    #[test]
+    fn repositioned_cards_refill_their_mirrors() {
+        let backing = card(0.0, 0.0, 500.0, 500.0);
+        let old = [
+            card(10.0, 10.0, 100.0, 50.0),
+            card(200.0, 200.0, 80.0, 80.0),
+        ];
+        let new = [
+            card(10.0, 10.0, 100.0, 50.0),
+            card(200.0, 210.0, 80.0, 80.0),
+            card(300.0, 300.0, 10.0, 10.0),
+        ];
+        assert_eq!(
+            cards_repositioned(&old, &new, backing, 1.0),
+            vec![false, true, true]
+        );
+        assert_eq!(
+            cards_repositioned(&old, &old[..1], backing, 1.0),
+            vec![false]
+        );
+    }
+
+    #[test]
+    fn subpixel_moves_keep_their_mirrors() {
+        let backing = card(0.0, 0.0, 500.0, 500.0);
+        let old = [card(10.0, 10.0, 100.0, 50.0)];
+        // The crop still rounds to the same pixels.
+        let jittered = [card(10.004, 10.0, 100.0, 50.0)];
+        assert_eq!(
+            cards_repositioned(&old, &jittered, backing, 1.0),
+            vec![false]
+        );
+        // The crop rounds to the next pixel.
+        let shifted = [card(10.6, 10.0, 100.0, 50.0)];
+        assert_eq!(cards_repositioned(&old, &shifted, backing, 1.0), vec![true]);
+    }
+
+    #[test]
+    fn cards_below_a_covering_card_are_hidden() {
+        let cards = [
+            card(0.0, 0.0, 100.0, 100.0),
+            card(10.0, 10.0, 20.0, 20.0),
+            card(0.0, 0.0, 1000.0, 1000.0),
+            card(5.0, 5.0, 10.0, 10.0),
+        ];
+        assert_eq!(
+            hidden_cards(&cards, Vec2::new(1000.0, 1000.0)),
+            vec![true, true, false, true]
+        );
+        assert_eq!(
+            hidden_cards(&cards[..2], Vec2::new(1000.0, 1000.0)),
+            vec![false, false]
+        );
+    }
+
+    #[test]
+    fn idle_cards_need_no_frame_without_signals() {
+        assert!(!CardFrameSignals::default().needs_frame());
+    }
+
+    #[test]
+    fn each_card_signal_alone_needs_a_frame() {
+        let cases = [
+            CardFrameSignals {
+                input_dirty: true,
+                ..CardFrameSignals::default()
+            },
+            CardFrameSignals {
+                pointer_dirty: true,
+                ..CardFrameSignals::default()
+            },
+            CardFrameSignals {
+                hover_changed: true,
+                ..CardFrameSignals::default()
+            },
+            CardFrameSignals {
+                forced: true,
+                ..CardFrameSignals::default()
+            },
+            CardFrameSignals {
+                external_dirty: true,
+                ..CardFrameSignals::default()
+            },
+            CardFrameSignals {
+                last_repaint: true,
+                ..CardFrameSignals::default()
+            },
+            CardFrameSignals {
+                wake_due: true,
+                ..CardFrameSignals::default()
+            },
+        ];
+        for case in cases {
+            assert!(case.needs_frame());
+        }
+    }
+
+    #[test]
+    fn hiding_a_card_drops_its_mirror_so_unhiding_refills_it() {
+        assert!(keep_card_mirror(false, false, false));
+        assert!(!keep_card_mirror(true, false, false));
+        assert!(!keep_card_mirror(false, true, false));
+        // A hidden card keeps no mirror, so becoming visible fills it again.
+        assert!(!keep_card_mirror(false, false, true));
+    }
+
+    #[test]
+    fn the_card_dirty_flag_is_consumed_once() {
+        let dirty = CpuiCardDirty::default();
+        assert!(!dirty.is_dirty());
+        dirty.mark();
+        assert!(dirty.is_dirty());
+        assert!(dirty.take());
+        assert!(!dirty.is_dirty());
+        assert!(!dirty.take());
     }
 }

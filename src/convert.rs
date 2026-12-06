@@ -64,6 +64,13 @@ pub(crate) fn editing(shortcut: cpui::Shortcut, apple: bool) -> Option<cpui::Key
     let command = if apple { mods.cmd } else { mods.ctrl };
     let word = if apple { mods.alt } else { mods.ctrl };
     Some(match shortcut.key {
+        // Outside Apple platforms, Control + Insert copies and Shift + Delete cuts.
+        cpui::KeyCode::Named(cpui::Key::Insert) if !apple && mods.ctrl && !mods.shift => {
+            cpui::Key::Copy
+        }
+        cpui::KeyCode::Named(cpui::Key::Delete) if !apple && mods.shift && !mods.ctrl => {
+            cpui::Key::Cut
+        }
         cpui::KeyCode::Named(cpui::Key::Left) if apple && mods.cmd => cpui::Key::Home,
         cpui::KeyCode::Named(cpui::Key::Right) if apple && mods.cmd => cpui::Key::End,
         cpui::KeyCode::Named(cpui::Key::Left) if word => cpui::Key::WordLeft,
@@ -74,6 +81,9 @@ pub(crate) fn editing(shortcut: cpui::Shortcut, apple: bool) -> Option<cpui::Key
         cpui::KeyCode::Char('a') if command => cpui::Key::SelectAll,
         cpui::KeyCode::Char('c') if command => cpui::Key::Copy,
         cpui::KeyCode::Char('x') if command => cpui::Key::Cut,
+        cpui::KeyCode::Char('z') if command && mods.shift => cpui::Key::Redo,
+        cpui::KeyCode::Char('z') if command => cpui::Key::Undo,
+        cpui::KeyCode::Char('y') if !apple && command => cpui::Key::Redo,
         cpui::KeyCode::Char(_) => return None,
     })
 }
@@ -94,15 +104,23 @@ pub(crate) fn repeats(key: cpui::Key) -> bool {
     )
 }
 
-/// Whether this key press is the platform's paste shortcut (Command+V on Apple, Control+V
-/// elsewhere).
+/// Whether this key press is the platform's paste shortcut.
+///
+/// Command+V on Apple, Control+V elsewhere, and also Shift+Insert outside Apple platforms, as in
+/// CPUI's own window host.
 pub(crate) fn pastes(shortcut: cpui::Shortcut, apple: bool) -> bool {
     let command = if apple {
         shortcut.mods.cmd
     } else {
         shortcut.mods.ctrl
     };
-    command && shortcut.key == cpui::KeyCode::Char('v')
+    match shortcut.key {
+        cpui::KeyCode::Char('v') => command,
+        cpui::KeyCode::Named(cpui::Key::Insert) => {
+            !apple && shortcut.mods.shift && !shortcut.mods.ctrl
+        }
+        _ => false,
+    }
 }
 
 /// Whether the text a key press produced belongs in `Input::text`.
@@ -143,6 +161,7 @@ fn named_key(key: &Key) -> Option<cpui::Key> {
         Key::Enter => cpui::Key::Enter,
         Key::Tab => cpui::Key::Tab,
         Key::Space => cpui::Key::Space,
+        Key::Insert => cpui::Key::Insert,
         Key::Escape => cpui::Key::Escape,
         Key::PageUp => cpui::Key::PageUp,
         Key::PageDown => cpui::Key::PageDown,
@@ -445,6 +464,57 @@ mod tests {
         assert!(pastes(v(command, true), true));
         assert!(!pastes(v(command, false), false));
         assert!(!pastes(v(Modifiers::default(), false), false));
+    }
+
+    #[test]
+    fn undo_and_redo_follow_the_platform() {
+        let command = Modifiers {
+            ctrl: true,
+            super_key: true,
+            ..Modifiers::default()
+        };
+        let shifted = Modifiers {
+            shift: true,
+            ..command
+        };
+        let z =
+            |modifiers, apple| key_for(Key::Character("z".into()), KeyCode::KeyZ, modifiers, apple);
+        let y =
+            |modifiers, apple| key_for(Key::Character("y".into()), KeyCode::KeyY, modifiers, apple);
+
+        assert_eq!(editing(z(command, false), false), Some(cpui::Key::Undo));
+        assert_eq!(editing(z(command, true), true), Some(cpui::Key::Undo));
+        assert_eq!(editing(z(shifted, false), false), Some(cpui::Key::Redo));
+        assert_eq!(editing(z(shifted, true), true), Some(cpui::Key::Redo));
+        assert_eq!(editing(y(command, false), false), Some(cpui::Key::Redo));
+        // Control + Y is not redo on Apple platforms.
+        assert_eq!(editing(y(command, true), true), None);
+    }
+
+    #[test]
+    fn insert_shortcuts_match_cpui() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let insert = |modifiers, apple| key_for(Key::Insert, KeyCode::Insert, modifiers, apple);
+        let delete = |modifiers, apple| key_for(Key::Delete, KeyCode::Delete, modifiers, apple);
+
+        assert_eq!(editing(insert(ctrl, false), false), Some(cpui::Key::Copy));
+        assert_eq!(
+            editing(insert(shift, false), false),
+            Some(cpui::Key::Insert)
+        );
+        assert_eq!(editing(delete(shift, false), false), Some(cpui::Key::Cut));
+        assert_eq!(editing(delete(shift, true), true), Some(cpui::Key::Delete));
+
+        assert!(pastes(insert(shift, false), false));
+        assert!(!pastes(insert(shift, false), true));
+        assert!(!pastes(insert(ctrl, false), false));
     }
 
     #[test]
