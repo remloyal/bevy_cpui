@@ -325,7 +325,7 @@ pub(crate) const FULL_UPDATE_PERCENT: u64 = 60;
 
 /// Whether CPUI's declared damage already covers enough of the surface that the pixel diff
 /// cannot lead anywhere but the whole-image path.
-fn damage_covers_most(damaged: f32, logical_area: f32) -> bool {
+pub(crate) fn damage_covers_most(damaged: f32, logical_area: f32) -> bool {
     damaged > 0.0 && damaged * 100.0 >= logical_area * FULL_UPDATE_PERCENT as f32
 }
 

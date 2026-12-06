@@ -53,19 +53,18 @@ pub(crate) fn hit_test_overlay(
     input_state.pointer_over_ui = pointer_over_ui;
     input_state.text_focus = runtime.text_focus;
 
-    if transparent {
-        for mut pickable in &mut panels {
-            *pickable = if pointer_over_ui {
-                Pickable::default()
-            } else {
-                Pickable::IGNORE
-            };
-        }
+    // An opaque panel owns its whole rectangle, including after a runtime
+    // switch from the transparent surface; an overlay only blocks painted
+    // pixels. Writing an unchanged value would still mark the component
+    // changed, so only write on a real transition.
+    let wanted = if transparent && !pointer_over_ui {
+        Pickable::IGNORE
     } else {
-        // An opaque panel owns its whole rectangle, including after a runtime
-        // switch from the transparent surface.
-        for mut pickable in &mut panels {
-            *pickable = Pickable::default();
+        Pickable::default()
+    };
+    for mut pickable in &mut panels {
+        if *pickable != wanted {
+            *pickable = wanted;
         }
     }
 }

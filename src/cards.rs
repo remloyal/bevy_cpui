@@ -61,7 +61,7 @@ use bevy::window::{CursorIcon, Ime, PrimaryWindow, SystemCursorIcon};
 
 use crate::convert;
 use crate::render::{
-    CpuiPatch, CpuiPatchItem, FULL_UPDATE_PERCENT, register_patch_pipeline,
+    CpuiPatch, CpuiPatchItem, FULL_UPDATE_PERCENT, damage_covers_most, register_patch_pipeline,
     straight_bgra as straight_bgra_pixel,
 };
 
@@ -755,6 +755,12 @@ struct CpuiCardsRuntime {
     backing: CpuiCardRect,
     window_entity: Entity,
     window: Vec2,
+    /// The window size seen last frame, used to detect that a resize is still
+    /// in progress.
+    pending_window: Vec2,
+    /// Consecutive frames `pending_window` has not changed while it differs
+    /// from `window`.
+    window_stable_frames: u8,
     scale: f32,
     camera: Option<Entity>,
     config: CpuiCardsConfig,
@@ -947,17 +953,41 @@ fn empty_image(width: u32, height: u32) -> Image {
     image
 }
 
-fn straight_bgra(pixels: &[u32]) -> Vec<u8> {
-    let mut out = vec![0; pixels.len() * 4];
-    {
-        let (chunks, _) = out.as_chunks_mut::<4>();
-        for (chunk, &pixel) in chunks.iter_mut().zip(pixels) {
-            chunk.copy_from_slice(&straight_bgra_pixel(pixel));
-        }
-    }
-    out
+/// Rewrites a whole card texture from the snapshot.
+///
+/// Reuses the card's mirror and the image's buffer instead of allocating a crop
+/// and a BGRA copy, and fills both in one pass over the card.
+fn write_card_full(
+    mirror: &mut Vec<u32>,
+    image: &mut Image,
+    snapshot: &cpui::Snapshot,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) {
+    let len = width as usize * height as usize;
+    mirror.clear();
+    mirror.resize(len, 0);
+    let data = image.data.get_or_insert_with(Vec::new);
+    data.clear();
+    data.resize(len * 4, 0);
+    write_card_rect(
+        data,
+        mirror,
+        snapshot,
+        x,
+        y,
+        width,
+        (0, 0, width.saturating_sub(1), height.saturating_sub(1)),
+    );
 }
 
+/// Materializes one card crop, padding pixels outside the snapshot with zeros.
+///
+/// Only the tests need the materialized crop; the runtime compares and
+/// converts in place.
+#[cfg(test)]
 fn copy_snapshot_pixels(
     snapshot: &cpui::Snapshot,
     x: u32,
@@ -1041,17 +1071,26 @@ fn update_card_node(
     let Ok(mut entity) = world.get_entity_mut(entity) else {
         return;
     };
-    entity.insert(GlobalZIndex(z_index));
-    if let Some(camera) = camera {
-        entity.insert(UiTargetCamera(camera));
-    } else {
-        entity.remove::<UiTargetCamera>();
+    // Only write components whose value changed: a write marks the entity
+    // changed even when the value is the same, and animated layouts call this
+    // every frame.
+    if entity.get::<GlobalZIndex>().map(|z| z.0) != Some(z_index) {
+        entity.insert(GlobalZIndex(z_index));
     }
-    entity.insert(if hidden {
+    if entity.get::<UiTargetCamera>().map(|camera| camera.0) != camera {
+        match camera {
+            Some(camera) => entity.insert(UiTargetCamera(camera)),
+            None => entity.remove::<UiTargetCamera>(),
+        };
+    }
+    let visibility = if hidden {
         Visibility::Hidden
     } else {
         Visibility::Inherited
-    });
+    };
+    if entity.get::<Visibility>() != Some(&visibility) {
+        entity.insert(visibility);
+    }
 }
 
 fn create_runtime(
@@ -1103,6 +1142,8 @@ fn create_runtime(
         backing,
         window_entity,
         window,
+        pending_window: window,
+        window_stable_frames: 0,
         scale,
         camera,
         config: config.clone(),
@@ -1290,6 +1331,10 @@ fn creation_config_changed(runtime: &CpuiCardsRuntime, config: &CpuiCardsConfig)
         || runtime.config.pickable != config.pickable
 }
 
+/// Frames a resized window must keep its size before the card surface is
+/// rebuilt for it.
+const WINDOW_SETTLE_FRAMES: u8 = 1;
+
 /// Creates, relayouts and tears down the lazy card runtime.
 fn sync_cards(world: &mut World) {
     let cards = world.resource::<CpuiCardLayout>().cards.clone();
@@ -1308,22 +1353,48 @@ fn sync_cards(world: &mut World) {
         .get_resource::<CpuiCardTarget>()
         .and_then(|target| target.camera);
 
+    let Some(mut runtime) = world.remove_non_send::<CpuiCardsRuntime>() else {
+        if let Some(runtime) =
+            create_runtime(world, cards, window_entity, window, scale, camera, &config)
+        {
+            world.insert_non_send(runtime);
+        } else {
+            reset_card_input(world);
+        }
+        return;
+    };
+
     // Only a window, scale or backing change needs a new context: the
     // offscreen owns a font system and cannot be resized. Layout changes
     // within the same backing just move the existing card nodes.
-    let rebuild = match world.get_non_send::<CpuiCardsRuntime>() {
-        None => true,
-        Some(runtime) => {
-            runtime.window_entity != window_entity
-                || (runtime.window - window).abs().max_element() > 0.01
-                || (runtime.scale - scale).abs() > 1e-4
-                || creation_config_changed(runtime, &config)
-                || rect_differs(backing_for(&cards, window, &config), runtime.backing)
+    //
+    // Dragging a window edge changes its size every frame, and rebuilding the
+    // context, font system and textures each frame costs far more than showing
+    // the previous backing for a moment. Wait until the size stops changing,
+    // then rebuild once.
+    let window_changed = (runtime.window - window).abs().max_element() > 0.01;
+    if window_changed {
+        if (runtime.pending_window - window).abs().max_element() > 0.01 {
+            runtime.pending_window = window;
+            runtime.window_stable_frames = 0;
+        } else {
+            runtime.window_stable_frames = runtime.window_stable_frames.saturating_add(1);
         }
-    };
+    } else {
+        runtime.pending_window = window;
+        runtime.window_stable_frames = 0;
+    }
+    let window_settled = !window_changed || runtime.window_stable_frames >= WINDOW_SETTLE_FRAMES;
+
+    let rebuild = runtime.window_entity != window_entity
+        || (window_changed && window_settled)
+        || (runtime.scale - scale).abs() > 1e-4
+        || creation_config_changed(&runtime, &config)
+        || (rect_differs(backing_for(&cards, window, &config), runtime.backing) && window_settled);
     if rebuild {
         // The runtime is recreated below, so keep the input ownership for the
         // new surface instead of clearing it for a frame.
+        world.insert_non_send(runtime);
         teardown(world, false);
         if let Some(runtime) =
             create_runtime(world, cards, window_entity, window, scale, camera, &config)
@@ -1335,9 +1406,6 @@ fn sync_cards(world: &mut World) {
         return;
     }
 
-    let Some(mut runtime) = world.remove_non_send::<CpuiCardsRuntime>() else {
-        return;
-    };
     if runtime.cards != cards {
         relayout_cards(world, &mut runtime, cards, &config, camera);
     } else if runtime.camera != camera {
@@ -1494,6 +1562,10 @@ fn update_card_images(
         return;
     }
     let snapshot = runtime.target.snapshot();
+    // CPUI already knows which paint rectangles changed. When they cover most
+    // of the backing, every card's diff can only end in the full-update path,
+    // so skip the per-card scan (the panel path makes the same trade).
+    let full_backing = damage_covers_most(output.damaged, runtime.backing.w * runtime.backing.h);
     let mut items = Vec::new();
     let mut full_upload = false;
     // Use the rectangles this frame was rendered with; a layout change is
@@ -1512,27 +1584,28 @@ fn update_card_images(
                 .and_then(|image| image.data.as_ref())
                 .is_some_and(|data| data.len() == len * 4);
         if !mirrored {
-            let pixels = copy_snapshot_pixels(snapshot, x, y, w, h);
             if let Some(mut image) = images.get_mut(&runtime.card_images[i]) {
-                image.data = Some(straight_bgra(&pixels));
-                runtime.card_last[i] = pixels;
+                write_card_full(&mut runtime.card_last[i], &mut image, snapshot, x, y, w, h);
                 full_upload = true;
             }
             continue;
         }
         // Compare the snapshot directly instead of materializing the whole card:
         // a full-window card would copy several megabytes every damaged frame.
-        let Some(rect) = card_dirty_bounds(snapshot, &runtime.card_last[i], x, y, w, h) else {
+        let rect = if full_backing {
+            Some((0, 0, w.saturating_sub(1), h.saturating_sub(1)))
+        } else {
+            card_dirty_bounds(snapshot, &runtime.card_last[i], x, y, w, h)
+        };
+        let Some(rect) = rect else {
             continue;
         };
         let bbox_area = u64::from(rect.2 - rect.0 + 1) * u64::from(rect.3 - rect.1 + 1);
         // A patch costs more per pixel than a full rewrite, so a large change is cheaper as a
         // whole-image update.
         if bbox_area * 100 >= len as u64 * FULL_UPDATE_PERCENT {
-            let pixels = copy_snapshot_pixels(snapshot, x, y, w, h);
             if let Some(mut image) = images.get_mut(&runtime.card_images[i]) {
-                image.data = Some(straight_bgra(&pixels));
-                runtime.card_last[i] = pixels;
+                write_card_full(&mut runtime.card_last[i], &mut image, snapshot, x, y, w, h);
                 full_upload = true;
             }
             continue;
@@ -1589,18 +1662,19 @@ fn update_card_images(
 #[cfg(test)]
 mod tests {
     use super::{
-        CardFrameSignals, CpuiCardDirty, CpuiCardInputState, CpuiCardRect, CpuiCardsRuntime,
-        backing_for, card_dirty_bounds, card_patch_item, card_pixels, cards_repositioned,
-        cards_with_new_pixels, copy_snapshot_pixels, covering_card, hidden_cards, keep_card_mirror,
-        mirrors_ready, rect_differs, teardown, union, write_card_rect,
+        CardFrameSignals, CpuiCardDirty, CpuiCardInputState, CpuiCardLayout, CpuiCardRect,
+        CpuiCardsRuntime, backing_for, card_dirty_bounds, card_patch_item, card_pixels,
+        cards_repositioned, cards_with_new_pixels, copy_snapshot_pixels, covering_card,
+        empty_image, hidden_cards, keep_card_mirror, mirrors_ready, rect_differs, sync_cards,
+        teardown, union, write_card_full, write_card_rect,
     };
     use crate::cards::CpuiCardsConfig;
-    use crate::render::{dirty_bounds, write_pixel_rect};
+    use crate::render::{CpuiPatch, dirty_bounds, straight_bgra, write_pixel_rect};
     use bevy::asset::{Assets, Handle};
     use bevy::ecs::world::World;
     use bevy::image::Image;
     use bevy::math::{UVec2, Vec2};
-    use bevy::window::Window;
+    use bevy::window::{PrimaryWindow, Window};
     use cpui::Snapshot;
 
     fn card(x: f32, y: f32, w: f32, h: f32) -> CpuiCardRect {
@@ -1923,6 +1997,8 @@ mod tests {
             backing: CpuiCardRect::new(0.0, 0.0, 10.0, 10.0),
             window_entity: window,
             window: Vec2::new(10.0, 10.0),
+            pending_window: Vec2::new(10.0, 10.0),
+            window_stable_frames: 0,
             scale: 1.0,
             camera: None,
             config: CpuiCardsConfig::default(),
@@ -1954,6 +2030,63 @@ mod tests {
         assert!(!input.pointer_over_card);
         assert!(!input.text_focus);
         assert!(!input.modal);
+    }
+
+    #[test]
+    fn a_full_card_write_matches_the_materialized_crop() {
+        let snapshot = Snapshot {
+            width: 5,
+            height: 4,
+            pixels: (0..20).map(|i| 0x8000_0000 | (i * 3)).collect(),
+        };
+        let (x, y, w, h) = (1, 1, 3, 2);
+        let mut mirror = Vec::new();
+        let mut image = empty_image(w, h);
+        write_card_full(&mut mirror, &mut image, &snapshot, x, y, w, h);
+
+        let pixels = copy_snapshot_pixels(&snapshot, x, y, w, h);
+        assert_eq!(mirror, pixels);
+        let expected: Vec<u8> = pixels
+            .iter()
+            .flat_map(|&pixel| straight_bgra(pixel))
+            .collect();
+        assert_eq!(image.data.as_deref(), Some(expected.as_slice()));
+
+        // A second write reuses the buffers and still matches.
+        write_card_full(&mut mirror, &mut image, &snapshot, x, y, w, h);
+        assert_eq!(mirror, pixels);
+    }
+
+    #[test]
+    fn a_resizing_window_rebuilds_the_runtime_once_it_settles() {
+        let mut world = World::new();
+        world.insert_resource(Assets::<Image>::default());
+        world.insert_resource(CpuiCardLayout {
+            cards: vec![card(0.0, 0.0, 20.0, 20.0)],
+        });
+        world.insert_resource(CpuiCardsConfig::default());
+        world.insert_resource(CpuiCardInputState::default());
+        world.insert_resource(CpuiCardDirty::default());
+        world.insert_resource(CpuiPatch::default());
+        let window = world.spawn((Window::default(), PrimaryWindow)).id();
+
+        sync_cards(&mut world);
+        let original = world.non_send::<CpuiCardsRuntime>().window;
+
+        // While the window is dragged its size changes every frame: the
+        // runtime (and its font system) is kept instead of rebuilt.
+        let resized = original + Vec2::new(40.0, 30.0);
+        world
+            .get_mut::<Window>(window)
+            .expect("the primary window")
+            .resolution
+            .set(resized.x, resized.y);
+        sync_cards(&mut world);
+        assert_eq!(world.non_send::<CpuiCardsRuntime>().window, original);
+
+        // The same size on the next frame settles the resize.
+        sync_cards(&mut world);
+        assert_eq!(world.non_send::<CpuiCardsRuntime>().window, resized);
     }
 
     #[test]
