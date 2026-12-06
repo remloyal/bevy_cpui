@@ -286,6 +286,9 @@ snapshot, uploads the changed bounding box and can skip idle frames with
   state are lost during the rebuild. A card list change that keeps the backing
   relayouts instead. `keyboard_over_pointer` and `idle_skip` are read every
   frame and never rebuild.
+- Animating card rectangles so that the backing moves or resizes (for example
+  dragging the edge of the only card) rebuilds the CPUI context every frame.
+  Keep the card union stable during animations, or use a full-window card.
 - Card picking covers the whole rectangle; there is no per-pixel alpha hit test.
   Set `CpuiCardsConfig::pickable = false` when another layer should receive the
   pointer.
