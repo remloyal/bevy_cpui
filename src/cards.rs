@@ -6,7 +6,11 @@
 //!
 //! Cards are the only layout input: a full-screen dialog is simply a card whose
 //! rectangle covers the window, placed last in the list so it draws above the
-//! others.
+//! others. While a window-sized card is present, only that card's node is
+//! shown: the other cards are hidden because its texture already contains their
+//! pixels. Their widgets remain in the CPUI tree, so the covering card's UI
+//! should paint a full-window scrim or otherwise capture input when it must
+//! block them.
 //!
 //! The UI itself is a normal Bevy system:
 //!
@@ -157,6 +161,10 @@ pub struct CpuiCardLayout {
 }
 
 /// Pointer ownership for card UIs.
+///
+/// Read this after [`CpuiCardSystems::Drive`]; a system in `PreUpdate` (for
+/// example, before Bevy's picking) sees the previous frame's state. The
+/// resource resets to its default when the card surface is removed.
 #[derive(Resource, Debug, Default)]
 pub struct CpuiCardInputState {
     /// The pointer is over a card rectangle.
@@ -428,6 +436,16 @@ impl CpuiCardContext<'_, '_> {
         cpui_input.down = held && (pointer_over || was_down) || press;
         cpui_input.released = release;
         cpui_input.secondary = pointer_over && mouse.just_pressed(MouseButton::Right);
+        let was_middle_down = runtime.middle_down;
+        let middle_held = mouse.pressed(MouseButton::Middle);
+        let middle_ended = was_middle_down && !middle_held;
+        cpui_input.middle_pressed = pointer_over && mouse.just_pressed(MouseButton::Middle);
+        cpui_input.middle_down = middle_held && (pointer_over || was_middle_down);
+        cpui_input.middle_released = (mouse.just_released(MouseButton::Middle) || middle_ended)
+            && (pointer_over || was_middle_down);
+        runtime.middle_down = cpui_input.middle_down;
+        cpui_input.back = pointer_over && mouse.just_pressed(MouseButton::Back);
+        cpui_input.forward = pointer_over && mouse.just_pressed(MouseButton::Forward);
 
         // A fast click can report press and release in one update; CPUI needs a
         // held frame to see the click, so defer the release by one frame.
@@ -454,6 +472,7 @@ impl CpuiCardContext<'_, '_> {
             };
             cpui_input.scroll = -pixels.y;
             cpui_input.scroll_x = pixels.x;
+            cpui_input.scroll_notches = matches!(scroll.unit, MouseScrollUnit::Line);
         }
 
         let modifiers = convert::Modifiers {
@@ -684,6 +703,9 @@ impl CpuiCardContext<'_, '_> {
 
 /// Adds the lazy card surface to the app.
 ///
+/// Add this plugin after `DefaultPlugins`: the texture patch pipeline is
+/// registered when the plugin is built, and that needs the `RenderApp`.
+///
 /// Host systems update [`CpuiCardLayout`] in [`CpuiCardSystems::Layout`] and
 /// call [`CpuiCardContext::frame`] in [`CpuiCardSystems::Drive`].
 pub struct CpuiCardsPlugin {
@@ -747,6 +769,8 @@ struct CpuiCardsRuntime {
     preedit_cursor: Option<(usize, usize)>,
     pending_paste: Vec<ClipboardRead>,
     primary_down: bool,
+    /// Whether the middle button was held last frame (for releases outside the cards).
+    middle_down: bool,
     pending_release: bool,
     text_focus: bool,
     ime_owned: bool,
@@ -872,7 +896,11 @@ fn cards_repositioned(
         .collect()
 }
 
-/// Cards hidden because a window-sized card already contains their pixels.
+/// Cards hidden because the topmost window-sized card already contains their
+/// pixels.
+///
+/// Every other card is hidden, including cards placed after the covering card:
+/// the covering card's texture includes their pixels too.
 fn hidden_cards(cards: &[CpuiCardRect], window: Vec2) -> Vec<bool> {
     let covering = covering_card(cards, window);
     cards
@@ -884,7 +912,7 @@ fn hidden_cards(cards: &[CpuiCardRect], window: Vec2) -> Vec<bool> {
 
 /// Whether every card that needs a mirror has one.
 ///
-/// Cards hidden under a window-sized card are never updated, so their mirrors
+/// Cards hidden by a window-sized card are never updated, so their mirrors
 /// stay empty and must not keep the unchanged-frame gate open.
 fn mirrors_ready(card_last: &[Vec<u32>], covering: Option<usize>) -> bool {
     card_last.iter().enumerate().all(|(index, pixels)| {
@@ -1088,6 +1116,7 @@ fn create_runtime(
         preedit_cursor: None,
         pending_paste: Vec::new(),
         primary_down: false,
+        middle_down: false,
         pending_release: false,
         text_focus: false,
         ime_owned: false,
@@ -1204,7 +1233,7 @@ fn relayout_cards(
     runtime.force_frame = true;
 }
 
-fn teardown(world: &mut World) {
+fn teardown(world: &mut World, reset_input: bool) {
     let Some(runtime) = world.remove_non_send::<CpuiCardsRuntime>() else {
         return;
     };
@@ -1241,6 +1270,16 @@ fn teardown(world: &mut World) {
     if let Some(mut patch) = world.get_resource_mut::<CpuiPatch>() {
         patch.cards.clear();
     }
+    if reset_input {
+        reset_card_input(world);
+    }
+}
+
+/// Clears pointer ownership left behind by a card surface that is gone.
+fn reset_card_input(world: &mut World) {
+    if let Some(mut input) = world.get_resource_mut::<CpuiCardInputState>() {
+        *input = CpuiCardInputState::default();
+    }
 }
 
 fn creation_config_changed(runtime: &CpuiCardsRuntime, config: &CpuiCardsConfig) -> bool {
@@ -1255,11 +1294,11 @@ fn creation_config_changed(runtime: &CpuiCardsRuntime, config: &CpuiCardsConfig)
 fn sync_cards(world: &mut World) {
     let cards = world.resource::<CpuiCardLayout>().cards.clone();
     let Some((window_entity, width, height, window_scale)) = window_info(world) else {
-        teardown(world);
+        teardown(world, true);
         return;
     };
     if cards.is_empty() {
-        teardown(world);
+        teardown(world, true);
         return;
     }
     let config = world.resource::<CpuiCardsConfig>().clone();
@@ -1283,11 +1322,15 @@ fn sync_cards(world: &mut World) {
         }
     };
     if rebuild {
-        teardown(world);
+        // The runtime is recreated below, so keep the input ownership for the
+        // new surface instead of clearing it for a frame.
+        teardown(world, false);
         if let Some(runtime) =
             create_runtime(world, cards, window_entity, window, scale, camera, &config)
         {
             world.insert_non_send(runtime);
+        } else {
+            reset_card_input(world);
         }
         return;
     }
@@ -1441,7 +1484,7 @@ fn update_card_images(
     images: &mut Assets<Image>,
     patch: &mut ResMut<CpuiPatch>,
 ) {
-    // Cards below a window-sized card are hidden: that card's texture already contains their
+    // Cards other than the covering card are hidden: that card's texture already contains their
     // pixels, so only it needs an update, and their mirrors stay empty.
     let covering = covering_card(&runtime.cards, runtime.window);
     // CPUI reports no damaged area when the frame is unchanged. On the first
@@ -1546,16 +1589,18 @@ fn update_card_images(
 #[cfg(test)]
 mod tests {
     use super::{
-        CardFrameSignals, CpuiCardDirty, CpuiCardRect, backing_for, card_dirty_bounds,
-        card_patch_item, card_pixels, cards_repositioned, cards_with_new_pixels,
-        copy_snapshot_pixels, covering_card, hidden_cards, keep_card_mirror, mirrors_ready,
-        rect_differs, union, write_card_rect,
+        CardFrameSignals, CpuiCardDirty, CpuiCardInputState, CpuiCardRect, CpuiCardsRuntime,
+        backing_for, card_dirty_bounds, card_patch_item, card_pixels, cards_repositioned,
+        cards_with_new_pixels, copy_snapshot_pixels, covering_card, hidden_cards, keep_card_mirror,
+        mirrors_ready, rect_differs, teardown, union, write_card_rect,
     };
     use crate::cards::CpuiCardsConfig;
     use crate::render::{dirty_bounds, write_pixel_rect};
-    use bevy::asset::Handle;
+    use bevy::asset::{Assets, Handle};
+    use bevy::ecs::world::World;
     use bevy::image::Image;
     use bevy::math::{UVec2, Vec2};
+    use bevy::window::Window;
     use cpui::Snapshot;
 
     fn card(x: f32, y: f32, w: f32, h: f32) -> CpuiCardRect {
@@ -1697,6 +1742,19 @@ mod tests {
     }
 
     #[test]
+    fn two_covering_cards_show_only_the_topmost() {
+        let cards = [
+            card(0.0, 0.0, 1000.0, 1000.0),
+            card(5.0, 5.0, 10.0, 10.0),
+            card(0.0, 0.0, 1000.0, 1000.0),
+        ];
+        assert_eq!(
+            hidden_cards(&cards, Vec2::new(1000.0, 1000.0)),
+            vec![true, true, false]
+        );
+    }
+
+    #[test]
     fn sparse_cards_use_the_union_and_dense_cards_the_window() {
         let sparse = [card(10.0, 10.0, 100.0, 100.0)];
         let config = CpuiCardsConfig::default();
@@ -1776,13 +1834,15 @@ mod tests {
     }
 
     #[test]
-    fn cards_below_a_covering_card_are_hidden() {
+    fn only_the_covering_card_is_shown() {
         let cards = [
             card(0.0, 0.0, 100.0, 100.0),
             card(10.0, 10.0, 20.0, 20.0),
             card(0.0, 0.0, 1000.0, 1000.0),
             card(5.0, 5.0, 10.0, 10.0),
         ];
+        // Index 3 is above the covering card, but the covering card's texture
+        // already contains its pixels, so it is hidden as well.
         assert_eq!(
             hidden_cards(&cards, Vec2::new(1000.0, 1000.0)),
             vec![true, true, false, true]
@@ -1842,6 +1902,58 @@ mod tests {
         assert!(!keep_card_mirror(false, true, false));
         // A hidden card keeps no mirror, so becoming visible fills it again.
         assert!(!keep_card_mirror(false, false, true));
+    }
+
+    #[test]
+    fn teardown_clears_the_card_input_state() {
+        let mut world = World::new();
+        world.insert_resource(Assets::<Image>::default());
+        world.insert_resource(CpuiCardInputState {
+            pointer_over_card: true,
+            text_focus: true,
+            modal: true,
+        });
+        let window = world.spawn(Window::default()).id();
+        let target =
+            cpui::Offscreen::new_transparent(10.0, 10.0, 1.0).expect("a transparent target");
+        let ctx = cpui::Context::new(cpui::Theme::dark());
+        world.insert_non_send(CpuiCardsRuntime {
+            ctx,
+            target,
+            backing: CpuiCardRect::new(0.0, 0.0, 10.0, 10.0),
+            window_entity: window,
+            window: Vec2::new(10.0, 10.0),
+            scale: 1.0,
+            camera: None,
+            config: CpuiCardsConfig::default(),
+            cards: Vec::new(),
+            card_nodes: Vec::new(),
+            card_images: Vec::new(),
+            card_last: Vec::new(),
+            card_patch_data: Vec::new(),
+            last_pointer: None,
+            preedit: String::new(),
+            preedit_cursor: None,
+            pending_paste: Vec::new(),
+            primary_down: false,
+            middle_down: false,
+            pending_release: false,
+            text_focus: false,
+            ime_owned: false,
+            cursor: None,
+            cursor_saved: None,
+            last_cursor: None,
+            force_frame: false,
+            last_repaint: false,
+            last_wake: None,
+        });
+
+        teardown(&mut world, true);
+
+        let input = world.resource::<CpuiCardInputState>();
+        assert!(!input.pointer_over_card);
+        assert!(!input.text_focus);
+        assert!(!input.modal);
     }
 
     #[test]

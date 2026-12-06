@@ -34,6 +34,9 @@ struct Inner<A> {
 
 /// Adds a CPUI panel to the app.
 ///
+/// Add this plugin after `DefaultPlugins`: the texture patch pipeline is
+/// registered when the plugin is built, and that needs the `RenderApp`.
+///
 /// The plugin owns the user's [`cpui::App`] and inserts it as
 /// [`CpuiApp<A>`](crate::CpuiApp), so other systems can read it with
 /// `Res<CpuiApp<A>>`.

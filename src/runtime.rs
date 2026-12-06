@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use bevy::prelude::{Handle, Image, Resource, Vec2};
-use bevy::window::SystemCursorIcon;
+use bevy::window::{CursorIcon, SystemCursorIcon};
 
 /// The user's CPUI app, stored as a normal Bevy resource.
 ///
@@ -48,6 +48,8 @@ pub struct CpuiRuntime {
     pub(crate) patch_data: Vec<u8>,
     /// Whether the primary button was held last frame (for releases outside the panel).
     pub(crate) primary_down: bool,
+    /// Whether the middle button was held last frame (for releases outside the panel).
+    pub(crate) middle_down: bool,
     /// A release that arrived in the same frame as its press, deferred by one frame.
     pub(crate) pending_release: bool,
     /// Whether CPUI last reported that a text widget wants keyboard input.
@@ -62,6 +64,8 @@ pub struct CpuiRuntime {
     pub(crate) pending_paste: Option<bevy::clipboard::ClipboardRead>,
     /// Last cursor icon applied to the window.
     pub(crate) cursor: Option<SystemCursorIcon>,
+    /// The cursor the host had before CPUI replaced it.
+    pub(crate) cursor_saved: Option<Option<CursorIcon>>,
 }
 
 impl CpuiRuntime {
@@ -98,6 +102,7 @@ impl CpuiRuntime {
             last_pixels,
             patch_data: Vec::new(),
             primary_down: false,
+            middle_down: false,
             pending_release: false,
             text_focus,
             preedit: String::new(),
@@ -105,6 +110,7 @@ impl CpuiRuntime {
             ime_owned: false,
             pending_paste: None,
             cursor: None,
+            cursor_saved: None,
         }
     }
 }

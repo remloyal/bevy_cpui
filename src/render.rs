@@ -81,13 +81,25 @@ pub(crate) struct CpuiPatch {
 
 /// Registers the patch extraction and flush systems once for both plugins.
 ///
+/// The plugins call this from `build`, when the `RenderApp` already exists, so
+/// add them after `DefaultPlugins` (which adds `RenderPlugin`).
+///
 /// Adding the same extract or flush system twice would make the schedules
 /// ambiguous, so whichever plugin is built first owns the registration.
 pub(crate) fn register_patch_pipeline(app: &mut App) {
+    // The systems need the `RenderApp`. Do not mark the extract plugin as added
+    // before it exists, so a later, correctly ordered plugin can still register.
+    app.init_resource::<CpuiPatch>();
+    if app.get_sub_app(RenderApp).is_none() {
+        warn!(
+            "cpui: the RenderApp is not available; add the CPUI plugin after DefaultPlugins \
+             so the texture patch pipeline can be registered"
+        );
+        return;
+    }
     if app.is_plugin_added::<ExtractResourcePlugin<CpuiPatch>>() {
         return;
     }
-    app.init_resource::<CpuiPatch>();
     app.add_plugins(ExtractResourcePlugin::<CpuiPatch>::default());
     if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
         render_app.add_systems(Render, flush_cpui_patch.in_set(RenderSystems::Queue));
@@ -374,6 +386,25 @@ impl FrameSignals {
     }
 }
 
+/// Puts back the cursor the host had before CPUI replaced it.
+///
+/// Called when the pointer leaves the panel, including on a skipped idle frame:
+/// a widget can disappear under a stationary pointer without any input signal.
+fn restore_saved_cursor(commands: &mut Commands, runtime: &mut CpuiRuntime, window_entity: Entity) {
+    let Some(saved) = runtime.cursor_saved.take() else {
+        return;
+    };
+    match saved {
+        Some(icon) => {
+            commands.entity(window_entity).insert(icon);
+        }
+        None => {
+            commands.entity(window_entity).remove::<CursorIcon>();
+        }
+    }
+    runtime.cursor = None;
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_cpui<A>(
     mut commands: Commands,
@@ -381,7 +412,7 @@ pub(crate) fn render_cpui<A>(
     mut user: ResMut<CpuiApp<A>>,
     mut images: ResMut<Assets<Image>>,
     mut panels: Query<(&mut ImageNode, &mut Node), With<CpuiPanel>>,
-    mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
+    mut windows: Query<(Entity, &mut Window, Option<&CursorIcon>), With<PrimaryWindow>>,
     config: Res<CpuiConfig>,
     appearance: Res<CpuiAppearance>,
     dirty: Res<CpuiDirty>,
@@ -395,15 +426,18 @@ pub(crate) fn render_cpui<A>(
     let Some(runtime) = runtime.as_deref_mut() else {
         return;
     };
-    if appearance.is_changed() {
-        appearance.apply(&mut runtime.ctx, runtime.transparent);
-    }
     let dirty_frame = dirty.take();
-    let Ok((window_entity, mut window)) = windows.single_mut() else {
+    let Ok((window_entity, mut window, existing_cursor)) = windows.single_mut() else {
         return;
     };
 
     let transparent = matches!(config.surface, CpuiSurface::FullWindow);
+    // A runtime-surface change needs the same rebuild as a resize: the target,
+    // the panel node and the theme's background alpha all depend on it.
+    let surface_changed = runtime.transparent != transparent;
+    if appearance.is_changed() || surface_changed {
+        appearance.apply(&mut runtime.ctx, transparent);
+    }
     let (width, height) = match &config.surface {
         CpuiSurface::Panel { width } => {
             (width.min(window.width()).max(1.0), window.height().max(1.0))
@@ -415,7 +449,8 @@ pub(crate) fn render_cpui<A>(
         .unwrap_or_else(|| window.scale_factor());
     let size = Vec2::new(width, height);
 
-    let resized = (runtime.logical_size - size).abs().max_element() > 0.01
+    let resized = surface_changed
+        || (runtime.logical_size - size).abs().max_element() > 0.01
         || (runtime.scale - scale).abs() > 1e-4;
 
     let (output, frame_time, freshly_uploaded) = if resized {
@@ -528,6 +563,9 @@ pub(crate) fn render_cpui<A>(
             .needs_frame();
         if !draw {
             runtime.input_dirty = false;
+            if !runtime.pointer_over_ui && !runtime.primary_down {
+                restore_saved_cursor(&mut commands, runtime, window_entity);
+            }
             perf.record_skip();
             return;
         }
@@ -765,12 +803,20 @@ pub(crate) fn render_cpui<A>(
     {
         window.title.clone_from(title);
     }
-    let icon = convert::cursor_icon(output.cursor);
-    if runtime.cursor != Some(icon) {
-        runtime.cursor = Some(icon);
-        commands
-            .entity(window_entity)
-            .insert(CursorIcon::System(icon));
+    let cursor_active = runtime.pointer_over_ui || runtime.primary_down;
+    if cursor_active {
+        let icon = convert::cursor_icon(output.cursor);
+        if runtime.cursor != Some(icon) {
+            if runtime.cursor_saved.is_none() {
+                runtime.cursor_saved = Some(existing_cursor.cloned());
+            }
+            runtime.cursor = Some(icon);
+            commands
+                .entity(window_entity)
+                .insert(CursorIcon::System(icon));
+        }
+    } else {
+        restore_saved_cursor(&mut commands, runtime, window_entity);
     }
     runtime.text_focus = output.ime;
 

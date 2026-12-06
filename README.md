@@ -51,9 +51,9 @@ cargo run --release --features demo --example card_backing
 CPUI_CARD_AUTOSTART=1 cargo run --release --features demo --example card_backing
 ```
 
-The examples need the `demo` feature: it adds the Bevy 2D/3D scene pieces,
-text, and the default font. A host that only embeds the plugin does not pay for
-them.
+The examples need the `demo` feature: it adds PBR, tonemapping LUTs with their
+zstd backend, and the default font. The library itself enables UI rendering,
+which pulls in the core pipeline, sprite rendering and text.
 
 `CPUI_WIDTH`/`CPUI_HEIGHT` set the window size; `CPUI_FULLSCREEN=1` asks for a
 borderless fullscreen window. `hud_cards` also reads `CPUI_SCALE` and sets it as
@@ -137,9 +137,10 @@ survive. Cards are Bevy UI nodes with `GlobalZIndex(config.z_index + index)`.
 
 `CpuiCardContext::frame` forwards CPUI input from Bevy before it draws:
 
-- Pointer position, primary press/release/hold, secondary press and wheel are
-  forwarded only inside the backing. A fast click that reports press and
-  release in one update is deferred by one frame.
+- Pointer position, primary press/release/hold, secondary press,
+  middle/back/forward buttons and the wheel are forwarded inside the backing;
+  presses and buttons need the pointer over a card. A fast click that reports
+  press and release in one update is deferred by one frame.
 - Keyboard shortcuts, editing keys, typed text, paste and IME are forwarded
   while CPUI has text focus, or while the pointer is over a card and
   `keyboard_over_pointer` is true (the default). Set it to `false` for HUD cards
@@ -154,18 +155,24 @@ survive. Cards are Bevy UI nodes with `GlobalZIndex(config.z_index + index)`.
   candidate window is placed from CPUI's `ime_area` plus the backing origin.
   Preedit and commit text are forwarded.
 - CPUI cursor icon requests (text, pointer, resize, grab, ...) are applied while
-  the pointer is over a card; leaving the cards restores the previous cursor.
+  the pointer is over a card; leaving the cards and releasing any drag restores
+  the previous cursor.
 
 `CpuiCardInputState` reports `pointer_over_card`, `text_focus` and `modal` so
 Bevy systems can gate their own input. `modal` is true whenever any card covers
-the window (a full-window card, including a permanent editor card). Pointer
-input outside the cards is untouched by the plugin.
+the window (a full-window card, including a permanent editor card). Read it
+after `CpuiCardSystems::Drive`; a system in `PreUpdate` sees the previous
+frame's state. Pointer input outside the cards is untouched by the plugin.
 
 The cards are clipped to their own rectangles. Tooltips, menus, selects and
 shadows that escape a card are not visible unless a card covers that area; use
-a full-window card for overlays that must cross cards. When cards overlap, only
-the topmost window-sized card is displayed; if a full-window card is present,
-the cards below it are hidden so their pixels are not blended twice.
+a full-window card for overlays that must cross cards. While a window-sized
+card is present, only the topmost window-sized card's node is displayed: every
+other card is hidden so its pixels are not blended twice, including cards
+placed after it. The covering card's texture already contains their pixels.
+Draw overlays that must appear above it inside that card. The hidden cards'
+widgets remain in the CPUI tree, so the covering card's UI should paint a
+full-window scrim or otherwise capture input when it must block them.
 
 ## Change detection
 
@@ -177,7 +184,7 @@ When it is non-zero, the host compares each visible card's current snapshot
 pixels with a per-card copy from the previous frame and finds the bounding box
 of the pixels that differ. Only that rectangle is converted from premultiplied
 `0xAARRGGBB` to straight BGRA and written into the card's GPU texture; cards
-hidden under a window-sized card are skipped. A rectangle that covers most of
+hidden by a window-sized card are skipped. A rectangle that covers most of
 its card, a card whose pixel size changed and the first frame after creation
 take the whole-image path instead, which re-uploads that card through
 `Assets<Image>`.
@@ -271,7 +278,9 @@ The crate still contains the earlier `CpuiPlugin` API: an opaque panel
 examples no longer use it; `CpuiCardsPlugin` is the recommended embedding. Both
 APIs share `convert` and the patch pipeline; the flat path diffs its own
 snapshot, uploads the changed bounding box and can skip idle frames with
-`CpuiConfig::idle_skip` (or `CPUI_IDLE_SKIP=1`).
+`CpuiConfig::idle_skip` (or `CPUI_IDLE_SKIP=1`). The opaque panel draws an
+extra frame on startup and a contrasting frame before the real one on resize,
+so `cpui::App::ui` can run twice there; keep its side effects idempotent.
 
 ## Limits
 
@@ -301,6 +310,11 @@ snapshot, uploads the changed bounding box and can skip idle frames with
   reason. Leave `idle_skip` off for such UIs.
 - No custom font configuration for transparent card targets; CPUI uses the
   platform fonts.
+- Only the primary and secondary mouse buttons, middle/back/forward buttons,
+  the wheel and keyboard are forwarded. Touch and trackpad pinch are not
+  bridged to CPUI.
+- The card surface ignores CPUI's window-control outputs (`title`, `quit`,
+  `close_window`, `fullscreen`, ...); the Bevy host owns the window.
 - No multiple CPUI windows, file drag-and-drop, file dialogs or accessibility
   tree.
 - Clipboard images are not supported; text is.
@@ -330,15 +344,19 @@ CPUI fits tool-style sidebars, inspectors and HUD cards. It is not a fit for
 - `MouseButton::Right` (not `Secondary`).
 - `Commands` has no `insert_non_send_resource`; the card plugin creates its
   CPUI runtime from an exclusive `Sync` system with `World::insert_non_send`.
-- If your 3D camera uses a viewport, UI is laid out to that viewport. Use
-  `CpuiCardTarget { window, camera: Some(ui_camera) }` when the cards should
-  render into a non-primary window or a specific UI camera.
+- The card surface assumes the UI camera's viewport starts at the window
+  origin. With an offset viewport, the card nodes are laid out relative to the
+  viewport while `CpuiCardLayout` and pointer positions are window-space; the
+  plugin does not convert between them. Keep the UI camera's viewport at the
+  window origin when using cards.
+- Add `CpuiCardsPlugin`/`CpuiPlugin` after `DefaultPlugins`. The texture patch
+  pipeline is registered when the plugin is built, which needs the `RenderApp`.
 - `Cargo.toml` turns Bevy's default features off. The crate enables only what it
-  uses itself: asset, image, render, window, winit, UI, picking, log and the
-  system clipboard. The `demo` feature adds what the examples need (core
-  pipeline, PBR, 2D sprites, tonemapping LUTs with their zstd backend, UI
-  render, text, the default font, UI picking). Audio, gamepads, glTF, scenes,
-  gizmos and post-processing are off.
+  uses itself: asset, image, render, window, winit, UI, UI render (which pulls
+  in the core pipeline, sprite rendering and text), picking, log and the system
+  clipboard. The `demo` feature adds PBR, tonemapping LUTs with their zstd
+  backend, and the default font. Audio, gamepads, glTF, scenes, gizmos and
+  post-processing are off.
 - The library imports the Bevy items it uses explicitly; `cards.rs` uses the
   Bevy prelude for its UI and window types.
 

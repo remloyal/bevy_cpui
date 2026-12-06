@@ -7,7 +7,7 @@ use bevy::prelude::{Entity, MessageReader, NonSendMut, Query, Res, ResMut, Vec2,
 use bevy::time::{Real, Time};
 use bevy::window::{Ime, PrimaryWindow, Window};
 
-use crate::config::{CpuiConfig, CpuiInputState};
+use crate::config::{CpuiConfig, CpuiInputState, CpuiSurface};
 use crate::convert;
 use crate::node::CpuiPanel;
 use crate::runtime::CpuiRuntime;
@@ -24,6 +24,7 @@ pub(crate) fn hit_test_overlay(
     mut runtime: Option<NonSendMut<CpuiRuntime>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut panels: Query<&mut Pickable, With<CpuiPanel>>,
+    config: Res<CpuiConfig>,
     mut input_state: ResMut<CpuiInputState>,
 ) {
     let Some(runtime) = runtime.as_deref_mut() else {
@@ -34,7 +35,10 @@ pub(crate) fn hit_test_overlay(
     };
     let cursor = window.cursor_position();
 
-    let pointer_over_ui = if runtime.transparent {
+    // Read the configured surface, not `runtime.transparent`: the render system
+    // applies a surface change later in the frame.
+    let transparent = matches!(config.surface, CpuiSurface::FullWindow);
+    let pointer_over_ui = if transparent {
         // Only painted CPUI pixels block the scene/UI behind. The dialog scrim
         // paints the whole window, so an open modal blocks everything.
         cursor.is_some_and(|c| snapshot_has_alpha(runtime.target.snapshot(), c, runtime.scale))
@@ -49,13 +53,19 @@ pub(crate) fn hit_test_overlay(
     input_state.pointer_over_ui = pointer_over_ui;
     input_state.text_focus = runtime.text_focus;
 
-    if runtime.transparent {
+    if transparent {
         for mut pickable in &mut panels {
             *pickable = if pointer_over_ui {
                 Pickable::default()
             } else {
                 Pickable::IGNORE
             };
+        }
+    } else {
+        // An opaque panel owns its whole rectangle, including after a runtime
+        // switch from the transparent surface.
+        for mut pickable in &mut panels {
+            *pickable = Pickable::default();
         }
     }
 }
@@ -137,6 +147,16 @@ pub(crate) fn forward_input(
     // Deliver the release even if the pointer left the panel during a drag.
     input.released = mouse.just_released(left) && (inside || runtime.primary_down);
     input.secondary = inside && mouse.just_pressed(MouseButton::Right);
+    let was_middle_down = runtime.middle_down;
+    let middle_held = mouse.pressed(MouseButton::Middle);
+    let middle_ended = was_middle_down && !middle_held;
+    input.middle_pressed = inside && mouse.just_pressed(MouseButton::Middle);
+    input.middle_down = middle_held && (inside || was_middle_down);
+    input.middle_released =
+        (mouse.just_released(MouseButton::Middle) || middle_ended) && (inside || was_middle_down);
+    runtime.middle_down = input.middle_down;
+    input.back = inside && mouse.just_pressed(MouseButton::Back);
+    input.forward = inside && mouse.just_pressed(MouseButton::Forward);
 
     // In reactive/low-power windows a fast click can report both the press and
     // the release in one update. CPUI needs a held frame to see the click, so
@@ -154,7 +174,8 @@ pub(crate) fn forward_input(
     runtime.primary_down = input.down;
 
     // In overlay mode, only scroll CPUI when the pointer is over painted UI.
-    let scroll_active = inside && (!runtime.transparent || runtime.pointer_over_ui);
+    let transparent = matches!(config.surface, CpuiSurface::FullWindow);
+    let scroll_active = inside && (!transparent || runtime.pointer_over_ui);
     if scroll_active {
         let pixels = match scroll.unit {
             MouseScrollUnit::Line => scroll.delta * 32.0,
@@ -163,6 +184,7 @@ pub(crate) fn forward_input(
         // Bevy reports positive delta upwards; CPUI expects positive downwards.
         input.scroll = -pixels.y;
         input.scroll_x = pixels.x;
+        input.scroll_notches = matches!(scroll.unit, MouseScrollUnit::Line);
     }
 
     let modifiers = convert::Modifiers {
@@ -177,7 +199,7 @@ pub(crate) fn forward_input(
     // Always drain the keyboard messages so they cannot be replayed on a later
     // frame; only apply them while CPUI owns the keyboard. In overlay mode a
     // full window would otherwise steal every key from the Bevy app.
-    let keyboard_active = if runtime.transparent {
+    let keyboard_active = if transparent {
         runtime.text_focus || (config.keyboard_over_pointer && runtime.pointer_over_ui)
     } else {
         inside || runtime.text_focus
@@ -318,9 +340,10 @@ mod tests {
 
     use super::{
         AccumulatedMouseScroll, ButtonInput, ButtonState, CpuiConfig, CpuiRuntime, Ime, KeyCode,
-        KeyboardInput, MouseButton, PrimaryWindow, Real, Time, Vec2, Window, convert,
-        forward_input, snapshot_alpha, snapshot_has_alpha,
+        KeyboardInput, MouseButton, MouseScrollUnit, PrimaryWindow, Real, Time, Vec2, Window,
+        convert, forward_input, snapshot_alpha, snapshot_has_alpha,
     };
+    use crate::config::CpuiSurface;
 
     fn snapshot() -> cpui::Snapshot {
         cpui::Snapshot {
@@ -397,6 +420,123 @@ mod tests {
 
     fn input(app: &App) -> &cpui::Input {
         &app.world().non_send::<CpuiRuntime>().ctx.input
+    }
+
+    #[test]
+    fn line_scroll_marks_notches() {
+        let (mut app, window) = test_app();
+        app.world_mut()
+            .get_mut::<Window>(window)
+            .expect("the primary window")
+            .set_cursor_position(Some(Vec2::new(10.0, 10.0)));
+        // The test runtime is a transparent overlay; scrolling needs painted UI.
+        app.world_mut()
+            .non_send_mut::<CpuiRuntime>()
+            .pointer_over_ui = true;
+        {
+            let mut scroll = app.world_mut().resource_mut::<AccumulatedMouseScroll>();
+            scroll.unit = MouseScrollUnit::Line;
+            scroll.delta = Vec2::new(0.0, 1.0);
+        }
+        app.update();
+        let forwarded = input(&app);
+        assert_eq!(forwarded.scroll, -32.0);
+        assert!(forwarded.scroll_notches);
+
+        {
+            let mut scroll = app.world_mut().resource_mut::<AccumulatedMouseScroll>();
+            scroll.unit = MouseScrollUnit::Pixel;
+            scroll.delta = Vec2::new(0.0, 10.0);
+        }
+        app.update();
+        let forwarded = input(&app);
+        assert_eq!(forwarded.scroll, -10.0);
+        assert!(!forwarded.scroll_notches);
+    }
+
+    #[test]
+    fn middle_and_side_buttons_are_forwarded() {
+        let (mut app, window) = test_app();
+        app.world_mut()
+            .get_mut::<Window>(window)
+            .expect("the primary window")
+            .set_cursor_position(Some(Vec2::new(10.0, 10.0)));
+        {
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.press(MouseButton::Middle);
+            mouse.press(MouseButton::Back);
+            mouse.press(MouseButton::Forward);
+        }
+        app.update();
+
+        let input = input(&app);
+        assert!(input.middle_pressed);
+        assert!(input.middle_down);
+        assert!(input.back);
+        assert!(input.forward);
+    }
+
+    #[test]
+    fn the_configured_surface_controls_scroll_gating() {
+        let (mut app, window) = test_app();
+        app.world_mut()
+            .get_mut::<Window>(window)
+            .expect("the primary window")
+            .set_cursor_position(Some(Vec2::new(10.0, 10.0)));
+        {
+            let mut scroll = app.world_mut().resource_mut::<AccumulatedMouseScroll>();
+            scroll.unit = MouseScrollUnit::Line;
+            scroll.delta = Vec2::new(0.0, 1.0);
+        }
+        // The default config is the opaque panel: scroll is forwarded inside
+        // the panel even when the pointer is not over painted UI.
+        app.update();
+        assert_eq!(input(&app).scroll, -32.0);
+
+        app.world_mut().resource_mut::<CpuiConfig>().surface = CpuiSurface::FullWindow;
+        app.update();
+        // The configured overlay only scrolls over painted UI.
+        assert_eq!(input(&app).scroll, 0.0);
+    }
+
+    #[test]
+    fn a_middle_release_outside_the_panel_is_forwarded() {
+        let (mut app, window) = test_app();
+        let move_to = |app: &mut App, position: Vec2| {
+            app.world_mut()
+                .get_mut::<Window>(window)
+                .expect("the primary window")
+                .set_cursor_position(Some(position));
+        };
+        let clear = |app: &mut App| {
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.clear_just_pressed(MouseButton::Middle);
+            mouse.clear_just_released(MouseButton::Middle);
+        };
+
+        move_to(&mut app, Vec2::new(10.0, 10.0));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Middle);
+        app.update();
+        clear(&mut app);
+        assert!(input(&app).middle_down);
+
+        move_to(&mut app, Vec2::new(400.0, 300.0));
+        app.update();
+        clear(&mut app);
+        assert!(
+            input(&app).middle_down,
+            "the hold survives leaving the panel"
+        );
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Middle);
+        app.update();
+        let state = input(&app);
+        assert!(state.middle_released);
+        assert!(!state.middle_down);
     }
 
     #[test]

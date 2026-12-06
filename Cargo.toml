@@ -9,18 +9,14 @@ publish = false
 
 [features]
 default = []
-# What the examples add: 2D/3D scene pieces, text, and the default font. The
-# library itself needs none of it.
+# What the examples add beyond the library: PBR, tonemapping LUTs with their
+# zstd backend, and the default font. The library always enables UI rendering,
+# which pulls in the core pipeline, sprite rendering and text.
 demo = [
-    "bevy/bevy_core_pipeline",
     "bevy/bevy_pbr",
-    "bevy/bevy_sprite",
     "bevy/tonemapping_luts",
     "bevy/zstd_rust",
-    "bevy/bevy_ui_render",
-    "bevy/bevy_text",
     "bevy/default_font",
-    "bevy/ui_picking",
 ]
 
 [dependencies]
@@ -29,8 +25,9 @@ demo = [
 # - bevy_asset/bevy_image/bevy_render: the `Image` the snapshot is uploaded to
 #   and the GPU texture update.
 # - bevy_window/bevy_winit: the primary window, cursor, IME and clipboard events.
-# - bevy_ui: `Node`, `ImageNode`, `UiTargetCamera` and `Pickable`.
-# - bevy_picking + ui_picking: card rectangles block Bevy UI picking.
+# - bevy_ui/bevy_ui_render: `Node`, `ImageNode`, `UiTargetCamera` and the UI
+#   render pass that draws the card nodes.
+# - bevy_picking + ui_picking: `Pickable`; card rectangles block Bevy UI picking.
 # - system_clipboard: reading and writing text for CPUI.
 bevy = { version = "0.20", default-features = false, features = [
     "std",
@@ -43,6 +40,7 @@ bevy = { version = "0.20", default-features = false, features = [
     "bevy_winit",
     "bevy_picking",
     "bevy_ui",
+    "bevy_ui_render",
     "ui_picking",
     "system_clipboard",
 ] }
