@@ -269,7 +269,7 @@ bounding-box upload.
 | Bandwidth | small vertex buffers | a changed card is copied in full; unchanged cards upload nothing |
 | Idle | UI paint still runs | CPUI skips unchanged raster; the host skips unchanged cards |
 | Alpha / overlay | transparent | per-card straight alpha; cards can float over a 3D scene |
-| Maturity | mature | CPUI 0.1.3, young API |
+| Maturity | mature | CPUI 0.1.4, young API |
 | Widgets | immediate-mode basics | 40+ desktop widgets, CJK/IME-oriented |
 
 CPUI fits tool-style sidebars, inspectors and HUD cards. It is not a fit for
@@ -298,20 +298,19 @@ CPUI fits tool-style sidebars, inspectors and HUD cards. It is not a fit for
 
 ## CPUI dependency
 
-CPUI is used unmodified. `Cargo.toml` pins the latest `remloyal/cpui` `dev`
-commit `6a03c16` (transparent offscreen targets, single-pass damage-planned
-frames, HarfRust/Skrifa text):
+CPUI is used unmodified. `Cargo.toml` pins the crates.io release `0.1.4`
+(transparent offscreen targets, single-pass damage-planned frames,
+HarfRust/Skrifa text):
 
 ```toml
-[patch.crates-io]
-cpui = { git = "https://github.com/remloyal/cpui", rev = "6a03c16ad4c0b7d15b7a77f7f51cd142df578e93" }
-cpui-render = { git = "https://github.com/remloyal/cpui", rev = "6a03c16ad4c0b7d15b7a77f7f51cd142df578e93" }
+cpui = "=0.1.4"
 ```
 
 Transparent offscreen targets were merged upstream in
 [DEEIX-AI/cpui PR #121](https://github.com/DEEIX-AI/cpui/pull/121), after the
-0.1.3 release. [PR #175](https://github.com/DEEIX-AI/cpui/pull/175) made their
-frames single-pass.
+0.1.3 release, and [PR #175](https://github.com/DEEIX-AI/cpui/pull/175) made
+their frames single-pass. Both are part of 0.1.4, so no `[patch.crates-io]` is
+needed.
 
 CPUI's `App` trait requires `'static`, while a Bevy system closure must borrow
 resources. `CpuiCardContext::frame` bridges the two with a private, scoped

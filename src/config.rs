@@ -14,9 +14,9 @@ pub enum CpuiSurface {
     Panel { width: f32 },
     /// Full-window transparent overlay.
     ///
-    /// Requires `cpui` with transparent offscreen support (merged upstream after
-    /// 0.1.3; this crate pins `dev` until 0.1.4). The interface background must
-    /// be transparent; the 3D scene shows through pixels with zero alpha.
+    /// Requires `cpui` with transparent offscreen support (available since
+    /// 0.1.4). The interface background must be transparent; the 3D scene
+    /// shows through pixels with zero alpha.
     FullWindow,
 }
 
