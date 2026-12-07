@@ -17,6 +17,9 @@ demo = [
     "bevy/tonemapping_luts",
     "bevy/zstd_rust",
     "bevy/default_font",
+    # `ime_probe` uses the stock text input widget, which needs input focus.
+    "bevy/bevy_ui_widgets",
+    "bevy/bevy_input_focus",
 ]
 
 [dependencies]
@@ -44,9 +47,10 @@ bevy = { version = "0.20", default-features = false, features = [
     "ui_picking",
     "system_clipboard",
 ] }
-# Pinned to the upstream revision that exposes `Offscreen::with_fonts` and
-# `Offscreen::transparent`; switch back to the crates.io release once it ships.
-cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "c761594182ab63659c575889c2af7c68fc6308e8" }
+# Pinned to the upstream revision that exposes `Offscreen::with_fonts`,
+# `Offscreen::transparent` and `Ui::clear_focus`; switch back to the crates.io
+# release once it ships.
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "fa222f350987e4fd910cd2cfb78ae27566ea4bd9" }
 
 [[example]]
 name = "panel_demo"
@@ -61,4 +65,14 @@ required-features = ["demo"]
 [[example]]
 name = "card_backing"
 path = "examples/card_backing.rs"
+required-features = ["demo"]
+
+[[example]]
+name = "editor_overlay"
+path = "examples/editor_overlay.rs"
+required-features = ["demo"]
+
+[[example]]
+name = "ime_probe"
+path = "examples/ime_probe.rs"
 required-features = ["demo"]
