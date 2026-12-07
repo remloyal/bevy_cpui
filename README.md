@@ -230,8 +230,30 @@ call `CpuiCardDirty::mark()` when that state changes, or leave `idle_skip` off.
 | `z_index` | `10` | Base z-index of the card nodes. |
 | `pickable` | `true` | Block Bevy picking over each card rectangle that is itself pickable. |
 | `pixel_hit_test` | `false` | Hit-test painted pixels at the pointer for card ownership and picking. |
+| `fonts` | platform | `cpui::FontSet` the cards draw with; see Fonts. |
 | `keyboard_over_pointer` | `true` | Forward keys while hovering, not only on text focus. |
 | `idle_skip` | `false` | Skip CPUI frames while the cards are idle; see Change detection. |
+
+### Fonts
+
+Cards draw with the platform's fonts. `CpuiCardsConfig::fonts` takes a
+`cpui::FontSet` instead, for a host that carries its own font, such as a CJK
+font embedded in the binary:
+
+```rust
+let mut fonts = cpui::FontSet::default();
+fonts
+    .ui
+    .push(cpui::FontSpec::Bytes(include_bytes!("../assets/chinese.ttf")));
+fonts.cjk_language = Some("zh-cn".into());
+config.fonts = fonts;
+```
+
+Changing the set at runtime rebuilds the backing, because CPUI chooses fonts
+when a target is created; focus, scroll positions and open popups are lost, as
+they are when the window size or a creation-time config field changes. A set
+that cannot be loaded falls back to the platform's fonts instead of dropping the
+card surface.
 
 `CpuiCardTarget` selects a non-primary window and an explicit UI camera:
 
@@ -313,8 +335,6 @@ so `cpui::App::ui` can run twice there; keep its side effects idempotent.
   background job, a resource read only inside the closure) freezes the card
   surface until something marks `CpuiCardDirty` or a frame is drawn for another
   reason. Leave `idle_skip` off for such UIs.
-- No custom font configuration for transparent card targets; CPUI uses the
-  platform fonts.
 - Only the primary and secondary mouse buttons, middle/back/forward buttons,
   the wheel and keyboard are forwarded. Touch and trackpad pinch are not
   bridged to CPUI.
@@ -369,19 +389,21 @@ CPUI fits tool-style sidebars, inspectors and HUD cards. It is not a fit for
 
 ## CPUI dependency
 
-CPUI is used unmodified. `Cargo.toml` pins the crates.io release `0.1.4`
-(transparent offscreen targets, single-pass damage-planned frames,
-HarfRust/Skrifa text):
+CPUI is used unmodified. `Cargo.toml` pins the upstream `dev` revision that
+exposes `Offscreen::with_fonts` and `Offscreen::transparent` (transparent
+offscreen targets, single-pass damage-planned frames, HarfRust/Skrifa text):
 
 ```toml
-cpui = "=0.1.4"
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "c7615941..." }
 ```
+
+Those two methods are unreleased; switch the dependency back to the crates.io
+release once it carries them.
 
 Transparent offscreen targets were merged upstream in
 [DEEIX-AI/cpui PR #121](https://github.com/DEEIX-AI/cpui/pull/121), after the
 0.1.3 release, and [PR #175](https://github.com/DEEIX-AI/cpui/pull/175) made
-their frames single-pass. Both are part of 0.1.4, so no `[patch.crates-io]` is
-needed.
+their frames single-pass.
 
 CPUI's `App` trait requires `'static`, while a Bevy system closure must borrow
 resources. `CpuiCardContext::frame` bridges the two with a private, scoped

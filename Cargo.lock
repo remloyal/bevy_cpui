@@ -2142,8 +2142,7 @@ dependencies = [
 [[package]]
 name = "cpui"
 version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2dd6fefb1741c9b365a5ad60e6fa6cc2b48f3ac9d6be5d8bea434784e9ad3b3"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=c761594182ab63659c575889c2af7c68fc6308e8#c761594182ab63659c575889c2af7c68fc6308e8"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_winit 0.34.2",
@@ -2171,14 +2170,12 @@ dependencies = [
 [[package]]
 name = "cpui-icons"
 version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcf1f2b1813495e3b59b2f0a92f5004bd5a9e072d6591eb5b36a5039ff3cd671"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=c761594182ab63659c575889c2af7c68fc6308e8#c761594182ab63659c575889c2af7c68fc6308e8"
 
 [[package]]
 name = "cpui-render"
 version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fb06242112e4dd945b1ec8752e1b9fbd3a80f36d4f4481607daf9f371b4caa3"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=c761594182ab63659c575889c2af7c68fc6308e8#c761594182ab63659c575889c2af7c68fc6308e8"
 dependencies = [
  "fontconfig",
  "harfrust 0.16.2",

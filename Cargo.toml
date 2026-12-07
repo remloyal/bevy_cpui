@@ -44,7 +44,9 @@ bevy = { version = "0.20", default-features = false, features = [
     "ui_picking",
     "system_clipboard",
 ] }
-cpui = "=0.1.4"
+# Pinned to the upstream revision that exposes `Offscreen::with_fonts` and
+# `Offscreen::transparent`; switch back to the crates.io release once it ships.
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "c761594182ab63659c575889c2af7c68fc6308e8" }
 
 [[example]]
 name = "panel_demo"

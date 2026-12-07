@@ -134,6 +134,13 @@ pub struct CpuiCardsConfig {
     /// backing snapshot is opaque; a transparent pixel lets the pointer through
     /// to the scene behind. Off by default: a card owns its whole rectangle.
     pub pixel_hit_test: bool,
+    /// Fonts the cards draw with.
+    ///
+    /// The platform's fonts by default. A host that carries its own, such as a
+    /// CJK font embedded in the binary, fills a [`cpui::FontSet`] here. CPUI
+    /// picks fonts when a target is created, so a new set rebuilds the backing
+    /// and with it the interface state.
+    pub fonts: cpui::FontSet,
     /// Forward keyboard input while the pointer is over a card.
     ///
     /// Disable this for HUD cards so hovering does not steal application
@@ -160,6 +167,7 @@ impl Default for CpuiCardsConfig {
             z_index: 10,
             pickable: true,
             pixel_hit_test: false,
+            fonts: cpui::FontSet::default(),
             keyboard_over_pointer: true,
             idle_skip: false,
         }
@@ -1235,7 +1243,7 @@ fn create_runtime(
     config: &CpuiCardsConfig,
 ) -> Option<CpuiCardsRuntime> {
     let backing = backing_for(&cards, window, config);
-    let target = match cpui::Offscreen::new_transparent(backing.w, backing.h, scale) {
+    let target = match create_target(backing.w, backing.h, scale, &config.fonts) {
         Ok(target) => target,
         Err(error) => {
             warn!("cpui: failed to create the card backing: {error}");
@@ -1302,6 +1310,29 @@ fn create_runtime(
         last_repaint: false,
         last_wake: None,
     })
+}
+
+/// The transparent backing the cards are drawn into, with `fonts`.
+///
+/// A custom set can only be chosen when a target is created, so it belongs to
+/// the creation config. A set that cannot be loaded falls back to the
+/// platform's instead of dropping the surface.
+fn create_target(
+    width: f32,
+    height: f32,
+    scale: f32,
+    fonts: &cpui::FontSet,
+) -> Result<cpui::Offscreen, cpui::Error> {
+    if *fonts == cpui::FontSet::default() {
+        return cpui::Offscreen::new_transparent(width, height, scale);
+    }
+    match cpui::Offscreen::with_fonts(width, height, scale, fonts) {
+        Ok(target) => Ok(target.transparent(true)),
+        Err(error) => {
+            warn!("cpui: failed to load the card fonts: {error}");
+            cpui::Offscreen::new_transparent(width, height, scale)
+        }
+    }
 }
 
 /// Applies a new card list to the existing runtime.
@@ -1468,6 +1499,7 @@ fn creation_config_changed(runtime: &CpuiCardsRuntime, config: &CpuiCardsConfig)
         || runtime.config.theme != config.theme
         || runtime.config.z_index != config.z_index
         || runtime.config.pickable != config.pickable
+        || runtime.config.fonts != config.fonts
 }
 
 /// Frames a resized window must keep its size before the card surface is
@@ -2582,5 +2614,51 @@ mod tests {
             card_node_position(&world, 0),
             (Val::Px(80.0), Val::Px(40.0))
         );
+    }
+
+    #[test]
+    fn the_default_fonts_are_the_platforms() {
+        assert_eq!(
+            CpuiCardsConfig::default().fonts,
+            crate::cpui::FontSet::default()
+        );
+    }
+
+    #[test]
+    fn changing_fonts_rebuilds_the_backing() {
+        let mut world = card_surface(vec![card(0.0, 0.0, 40.0, 30.0)], CpuiCardsConfig::default());
+        // A different set that still loads: the platform's fonts with Japanese
+        // glyph forms, so the test needs no font file.
+        let mut fonts = crate::cpui::FontSet::default();
+        fonts.cjk_language = Some("ja".into());
+        world.resource_mut::<CpuiCardsConfig>().fonts = fonts.clone();
+        let node = world.non_send::<CpuiCardsRuntime>().card_nodes[0];
+
+        sync_cards(&mut world);
+
+        let runtime = world.non_send::<CpuiCardsRuntime>();
+        assert_eq!(runtime.config.fonts, fonts);
+        // CPUI chooses fonts when a target is created, so a new set means a new
+        // backing and new card nodes.
+        assert_ne!(
+            runtime.card_nodes[0], node,
+            "a new backing replaces the card nodes"
+        );
+    }
+
+    #[test]
+    fn a_font_set_that_cannot_be_loaded_keeps_the_surface() {
+        let mut world = card_surface(vec![card(0.0, 0.0, 40.0, 30.0)], CpuiCardsConfig::default());
+        let mut fonts = crate::cpui::FontSet::default();
+        fonts.ui = vec![crate::cpui::FontSpec::Path("no/such/font.ttf".into())];
+        world.resource_mut::<CpuiCardsConfig>().fonts = fonts.clone();
+
+        // Missing fonts are skipped and the platform's fall back in, so this
+        // neither panics nor drops the surface.
+        sync_cards(&mut world);
+
+        let runtime = world.non_send::<CpuiCardsRuntime>();
+        assert_eq!(runtime.cards.len(), 1);
+        assert_eq!(runtime.config.fonts, fonts);
     }
 }
