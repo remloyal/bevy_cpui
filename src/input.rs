@@ -69,7 +69,10 @@ pub(crate) fn hit_test_overlay(
     }
 }
 
-fn snapshot_alpha(snapshot: &cpui::Snapshot, cursor: Vec2, scale: f32) -> u8 {
+/// The alpha of the snapshot pixel under a logical cursor position.
+///
+/// Shared with the card surface's optional pixel hit test.
+pub(crate) fn snapshot_alpha(snapshot: &cpui::Snapshot, cursor: Vec2, scale: f32) -> u8 {
     let x = (cursor.x * scale).floor();
     let y = (cursor.y * scale).floor();
     if x < 0.0 || y < 0.0 {
@@ -85,7 +88,7 @@ fn snapshot_alpha(snapshot: &cpui::Snapshot, cursor: Vec2, scale: f32) -> u8 {
         .map_or(0, |pixel| (pixel >> 24) as u8)
 }
 
-fn snapshot_has_alpha(snapshot: &cpui::Snapshot, cursor: Vec2, scale: f32) -> bool {
+pub(crate) fn snapshot_has_alpha(snapshot: &cpui::Snapshot, cursor: Vec2, scale: f32) -> bool {
     snapshot_alpha(snapshot, cursor, scale) > 0
 }
 

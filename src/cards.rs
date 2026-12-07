@@ -56,27 +56,45 @@ use bevy::picking::Pickable;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::ui::widget::NodeImageMode;
-use bevy::ui::{GlobalZIndex, UiTargetCamera};
+use bevy::ui::{GlobalZIndex, IsDefaultUiCamera, UiTargetCamera};
 use bevy::window::{CursorIcon, Ime, PrimaryWindow, SystemCursorIcon};
 
 use crate::convert;
+use crate::input::{snapshot_alpha, snapshot_has_alpha};
 use crate::render::{
     CpuiPatch, CpuiPatchItem, FULL_UPDATE_PERCENT, damage_covers_most, register_patch_pipeline,
     straight_bgra as straight_bgra_pixel,
 };
 
 /// A card's logical rectangle in window pixels.
+///
+/// `pickable` is not geometry: it only controls whether the card blocks Bevy
+/// picking over its rectangle, and defaults to `true`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CpuiCardRect {
     pub x: f32,
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// Block Bevy picking over this card's rectangle.
+    pub pickable: bool,
 }
 
 impl CpuiCardRect {
     pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { x, y, w, h }
+        Self {
+            x,
+            y,
+            w,
+            h,
+            pickable: true,
+        }
+    }
+
+    /// Sets whether this card blocks Bevy picking.
+    pub fn pickable(mut self, pickable: bool) -> Self {
+        self.pickable = pickable;
+        self
     }
 
     pub fn contains(&self, point: Vec2) -> bool {
@@ -104,11 +122,18 @@ pub struct CpuiCardsConfig {
     pub theme: cpui::Theme,
     /// Base z-index of the card nodes; cards later in the list are above.
     pub z_index: i32,
-    /// Block Bevy picking over the whole card rectangle.
+    /// Block Bevy picking over card rectangles.
     ///
-    /// Set this to `false` for cards that should pass picking through their
-    /// transparent pixels or let another UI layer handle the pointer.
+    /// This is the global switch: a card also has to be
+    /// [`CpuiCardRect::pickable`] to block. Set it to `false` to let every card
+    /// pass picking through to another UI layer.
     pub pickable: bool,
+    /// Hit-test the drawn pixels instead of the whole card rectangles.
+    ///
+    /// When on, a card owns the pointer and blocks Bevy picking only where its
+    /// backing snapshot is opaque; a transparent pixel lets the pointer through
+    /// to the scene behind. Off by default: a card owns its whole rectangle.
+    pub pixel_hit_test: bool,
     /// Forward keyboard input while the pointer is over a card.
     ///
     /// Disable this for HUD cards so hovering does not steal application
@@ -134,6 +159,7 @@ impl Default for CpuiCardsConfig {
             theme: cpui::Theme::dark(),
             z_index: 10,
             pickable: true,
+            pixel_hit_test: false,
             keyboard_over_pointer: true,
             idle_skip: false,
         }
@@ -167,7 +193,8 @@ pub struct CpuiCardLayout {
 /// resource resets to its default when the card surface is removed.
 #[derive(Resource, Debug, Default)]
 pub struct CpuiCardInputState {
-    /// The pointer is over a card rectangle.
+    /// The pointer is over a card rectangle, and with
+    /// [`CpuiCardsConfig::pixel_hit_test`] also over one of its painted pixels.
     pub pointer_over_card: bool,
     /// CPUI has text focus.
     pub text_focus: bool,
@@ -401,8 +428,14 @@ impl CpuiCardContext<'_, '_> {
             .iter()
             .any(|card| card.covers_window(window_size));
         let cursor = window.cursor_position();
-        let pointer_over =
-            cursor.is_some_and(|point| layout.cards.iter().any(|card| card.contains(point)));
+        let pointer_over = pointer_over_cards(
+            &layout.cards,
+            cursor,
+            runtime.backing,
+            runtime.scale,
+            runtime.target.snapshot(),
+            config.pixel_hit_test,
+        );
         let local = cursor.map(|c| Vec2::new(c.x - runtime.backing.x, c.y - runtime.backing.y));
         let inside = local.is_some_and(|point| {
             point.x >= 0.0
@@ -763,6 +796,9 @@ struct CpuiCardsRuntime {
     window_stable_frames: u8,
     scale: f32,
     camera: Option<Entity>,
+    /// The UI camera's viewport origin in logical pixels, subtracted from the
+    /// window-space card rectangles when placing the nodes.
+    viewport_origin: Vec2,
     config: CpuiCardsConfig,
     cards: Vec<CpuiCardRect>,
     card_nodes: Vec<Entity>,
@@ -810,6 +846,28 @@ fn window_info(world: &mut World) -> Option<(Entity, f32, f32, f32)> {
     ))
 }
 
+/// The UI camera's viewport origin in logical window pixels.
+///
+/// Bevy lays UI nodes out relative to the camera viewport, while card
+/// rectangles, the backing and pointer positions are window-space. Only the
+/// node positions need this conversion; a missing camera or viewport means the
+/// window origin.
+fn viewport_origin(world: &mut World, camera: Option<Entity>, window_scale: f32) -> Vec2 {
+    let camera = camera.or_else(|| {
+        // Without an explicit target camera, Bevy UI uses the camera marked as
+        // the default UI camera.
+        let mut cameras = world.query_filtered::<Entity, With<IsDefaultUiCamera>>();
+        cameras.iter(world).next()
+    });
+    let viewport = camera
+        .and_then(|camera| world.get::<Camera>(camera))
+        .and_then(|camera| camera.viewport.as_ref());
+    match viewport {
+        Some(viewport) => viewport.physical_position.as_vec2() / window_scale,
+        None => Vec2::ZERO,
+    }
+}
+
 fn union(cards: &[CpuiCardRect]) -> CpuiCardRect {
     let mut min_x = f32::MAX;
     let mut min_y = f32::MAX;
@@ -841,6 +899,74 @@ fn backing_for(cards: &[CpuiCardRect], window: Vec2, config: &CpuiCardsConfig) -
 
 fn covering_card(cards: &[CpuiCardRect], window: Vec2) -> Option<usize> {
     cards.iter().rposition(|card| card.covers_window(window))
+}
+
+/// Whether the pointer is over a card, optionally requiring a painted pixel.
+///
+/// Without `pixel_hit_test`, any card rectangle owns the pointer. With it, the
+/// backing snapshot must also be opaque under the cursor, so a transparent card
+/// lets the pointer through to the scene below.
+fn pointer_over_cards(
+    cards: &[CpuiCardRect],
+    cursor: Option<Vec2>,
+    backing: CpuiCardRect,
+    scale: f32,
+    snapshot: &cpui::Snapshot,
+    pixel_hit_test: bool,
+) -> bool {
+    cursor.is_some_and(|point| {
+        cards.iter().any(|card| card.contains(point))
+            && (!pixel_hit_test
+                || snapshot_has_alpha(snapshot, point - Vec2::new(backing.x, backing.y), scale))
+    })
+}
+
+/// The `Pickable` a card node gets from configuration alone.
+fn card_pickable(config: &CpuiCardsConfig, card: CpuiCardRect) -> Pickable {
+    if config.pickable && card.pickable {
+        Pickable::default()
+    } else {
+        Pickable::IGNORE
+    }
+}
+
+/// Applies per-card picking, including the alpha test under the pointer.
+///
+/// A card under a transparent pointer pixel becomes `Pickable::IGNORE` so Bevy
+/// picking reaches the scene behind it; otherwise the card keeps its configured
+/// value. Components are only written when the value changes, since every write
+/// marks the node changed.
+fn update_card_pickables(
+    world: &mut World,
+    runtime: &CpuiCardsRuntime,
+    config: &CpuiCardsConfig,
+    cursor: Option<Vec2>,
+) {
+    let alpha = cursor.map(|point| {
+        snapshot_alpha(
+            runtime.target.snapshot(),
+            point - Vec2::new(runtime.backing.x, runtime.backing.y),
+            runtime.scale,
+        )
+    });
+    for (index, node) in runtime.card_nodes.iter().enumerate() {
+        let card = runtime.cards[index];
+        let mut wanted = card_pickable(config, card);
+        // The snapshot is the composited backing, so alpha 0 means no card
+        // draws anything there; a painted pixel cannot be attributed to one
+        // card, so every card under it keeps its configured value.
+        if config.pixel_hit_test
+            && alpha == Some(0)
+            && cursor.is_some_and(|point| card.contains(point))
+        {
+            wanted = Pickable::IGNORE;
+        }
+        if let Some(mut pickable) = world.get_mut::<Pickable>(*node)
+            && *pickable != wanted
+        {
+            *pickable = wanted;
+        }
+    }
 }
 
 fn card_pixels(card: CpuiCardRect, backing: CpuiCardRect, scale: f32) -> (u32, u32, u32, u32) {
@@ -1012,6 +1138,7 @@ fn copy_snapshot_pixels(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_card_node(
     world: &mut World,
     card: CpuiCardRect,
@@ -1019,25 +1146,22 @@ fn spawn_card_node(
     index: usize,
     config: &CpuiCardsConfig,
     camera: Option<Entity>,
+    origin: Vec2,
     hidden: bool,
 ) -> Entity {
     let mut entity = world.spawn((
         ImageNode::new(image.clone()).with_mode(NodeImageMode::Stretch),
         Node {
             position_type: PositionType::Absolute,
-            left: px(card.x),
-            top: px(card.y),
+            left: px(card.x - origin.x),
+            top: px(card.y - origin.y),
             width: px(card.w),
             height: px(card.h),
             ..default()
         },
         GlobalZIndex(config.z_index + index as i32),
     ));
-    entity.insert(if config.pickable {
-        Pickable::default()
-    } else {
-        Pickable::IGNORE
-    });
+    entity.insert(card_pickable(config, card));
     if let Some(camera) = camera {
         entity.insert(UiTargetCamera(camera));
     }
@@ -1049,6 +1173,7 @@ fn spawn_card_node(
 
 /// Points an existing card node at a new rectangle, image and camera without
 /// replacing the entity, so its UI node keeps its identity.
+#[allow(clippy::too_many_arguments)]
 fn update_card_node(
     world: &mut World,
     entity: Entity,
@@ -1056,12 +1181,14 @@ fn update_card_node(
     image: &Handle<Image>,
     z_index: i32,
     camera: Option<Entity>,
+    origin: Vec2,
+    pickable: Pickable,
     hidden: bool,
 ) {
     if let Some(mut node) = world.get_mut::<Node>(entity) {
         node.position_type = PositionType::Absolute;
-        node.left = px(card.x);
-        node.top = px(card.y);
+        node.left = px(card.x - origin.x);
+        node.top = px(card.y - origin.y);
         node.width = px(card.w);
         node.height = px(card.h);
     }
@@ -1076,6 +1203,9 @@ fn update_card_node(
     // every frame.
     if entity.get::<GlobalZIndex>().map(|z| z.0) != Some(z_index) {
         entity.insert(GlobalZIndex(z_index));
+    }
+    if entity.get::<Pickable>() != Some(&pickable) {
+        entity.insert(pickable);
     }
     if entity.get::<UiTargetCamera>().map(|camera| camera.0) != camera {
         match camera {
@@ -1093,6 +1223,7 @@ fn update_card_node(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_runtime(
     world: &mut World,
     cards: Vec<CpuiCardRect>,
@@ -1100,6 +1231,7 @@ fn create_runtime(
     window: Vec2,
     scale: f32,
     camera: Option<Entity>,
+    viewport_origin: Vec2,
     config: &CpuiCardsConfig,
 ) -> Option<CpuiCardsRuntime> {
     let backing = backing_for(&cards, window, config);
@@ -1132,6 +1264,7 @@ fn create_runtime(
             index,
             config,
             camera,
+            viewport_origin,
             hidden[index],
         ));
     }
@@ -1146,6 +1279,7 @@ fn create_runtime(
         window_stable_frames: 0,
         scale,
         camera,
+        viewport_origin,
         config: config.clone(),
         card_last: cards.iter().map(|_| Vec::new()).collect(),
         card_patch_data: Vec::new(),
@@ -1180,6 +1314,7 @@ fn relayout_cards(
     cards: Vec<CpuiCardRect>,
     config: &CpuiCardsConfig,
     camera: Option<Entity>,
+    viewport_origin: Vec2,
 ) {
     let backing = runtime.backing;
     let scale = runtime.scale;
@@ -1228,6 +1363,8 @@ fn relayout_cards(
                     &card_images[index],
                     config.z_index + index as i32,
                     camera,
+                    viewport_origin,
+                    card_pickable(config, *card),
                     hidden[index],
                 );
                 node
@@ -1239,6 +1376,7 @@ fn relayout_cards(
                 index,
                 config,
                 camera,
+                viewport_origin,
                 hidden[index],
             ),
         };
@@ -1270,6 +1408,7 @@ fn relayout_cards(
     runtime.card_nodes = card_nodes;
     runtime.card_images = card_images;
     runtime.card_last = card_last;
+    runtime.viewport_origin = viewport_origin;
     // The offscreen still holds the previous layout: draw even when idle.
     runtime.force_frame = true;
 }
@@ -1352,11 +1491,23 @@ fn sync_cards(world: &mut World) {
     let camera = world
         .get_resource::<CpuiCardTarget>()
         .and_then(|target| target.camera);
+    let origin = viewport_origin(world, camera, window_scale);
+    let cursor = world
+        .get::<Window>(window_entity)
+        .and_then(|window| window.cursor_position());
 
     let Some(mut runtime) = world.remove_non_send::<CpuiCardsRuntime>() else {
-        if let Some(runtime) =
-            create_runtime(world, cards, window_entity, window, scale, camera, &config)
-        {
+        if let Some(runtime) = create_runtime(
+            world,
+            cards,
+            window_entity,
+            window,
+            scale,
+            camera,
+            origin,
+            &config,
+        ) {
+            update_card_pickables(world, &runtime, &config, cursor);
             world.insert_non_send(runtime);
         } else {
             reset_card_input(world);
@@ -1396,9 +1547,17 @@ fn sync_cards(world: &mut World) {
         // new surface instead of clearing it for a frame.
         world.insert_non_send(runtime);
         teardown(world, false);
-        if let Some(runtime) =
-            create_runtime(world, cards, window_entity, window, scale, camera, &config)
-        {
+        if let Some(runtime) = create_runtime(
+            world,
+            cards,
+            window_entity,
+            window,
+            scale,
+            camera,
+            origin,
+            &config,
+        ) {
+            update_card_pickables(world, &runtime, &config, cursor);
             world.insert_non_send(runtime);
         } else {
             reset_card_input(world);
@@ -1406,8 +1565,9 @@ fn sync_cards(world: &mut World) {
         return;
     }
 
-    if runtime.cards != cards {
-        relayout_cards(world, &mut runtime, cards, &config, camera);
+    let moved = (runtime.viewport_origin - origin).abs().max_element() > 0.01;
+    if runtime.cards != cards || moved {
+        relayout_cards(world, &mut runtime, cards, &config, camera, origin);
     } else if runtime.camera != camera {
         for node in &runtime.card_nodes {
             if world.get_entity(*node).is_err() {
@@ -1422,6 +1582,7 @@ fn sync_cards(world: &mut World) {
         }
     }
     runtime.camera = camera;
+    update_card_pickables(world, &runtime, &config, cursor);
     world.insert_non_send(runtime);
 }
 
@@ -1662,23 +1823,99 @@ fn update_card_images(
 #[cfg(test)]
 mod tests {
     use super::{
-        CardFrameSignals, CpuiCardDirty, CpuiCardInputState, CpuiCardLayout, CpuiCardRect,
-        CpuiCardsRuntime, backing_for, card_dirty_bounds, card_patch_item, card_pixels,
-        cards_repositioned, cards_with_new_pixels, copy_snapshot_pixels, covering_card,
-        empty_image, hidden_cards, keep_card_mirror, mirrors_ready, rect_differs, sync_cards,
-        teardown, union, write_card_full, write_card_rect,
+        CardFrameSignals, CpuiCardContext, CpuiCardDirty, CpuiCardInputState, CpuiCardLayout,
+        CpuiCardRect, CpuiCardsRuntime, backing_for, card_dirty_bounds, card_patch_item,
+        card_pixels, cards_repositioned, cards_with_new_pixels, copy_snapshot_pixels,
+        covering_card, empty_image, hidden_cards, keep_card_mirror, mirrors_ready,
+        pointer_over_cards, rect_differs, sync_cards, teardown, union, write_card_full,
+        write_card_rect,
     };
     use crate::cards::CpuiCardsConfig;
     use crate::render::{CpuiPatch, dirty_bounds, straight_bgra, write_pixel_rect};
     use bevy::asset::{Assets, Handle};
+    use bevy::camera::{Camera, Viewport};
+    use bevy::ecs::entity::Entity;
+    use bevy::ecs::message::Messages;
+    use bevy::ecs::query::With;
+    use bevy::ecs::system::RunSystemOnce;
     use bevy::ecs::world::World;
     use bevy::image::Image;
+    use bevy::input::ButtonInput;
+    use bevy::input::keyboard::{KeyCode, KeyboardInput};
+    use bevy::input::mouse::{AccumulatedMouseScroll, MouseButton};
     use bevy::math::{UVec2, Vec2};
-    use bevy::window::{PrimaryWindow, Window};
+    use bevy::picking::Pickable;
+    use bevy::prelude::default;
+    use bevy::ui::{IsDefaultUiCamera, Node, Val};
+    use bevy::window::{Ime, PrimaryWindow, Window};
     use cpui::Snapshot;
 
     fn card(x: f32, y: f32, w: f32, h: f32) -> CpuiCardRect {
         CpuiCardRect::new(x, y, w, h)
+    }
+
+    /// Draws an opaque button so the backing snapshot has painted pixels.
+    struct PaintedCard;
+
+    impl cpui::App for PaintedCard {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            ui.button("Hello");
+        }
+    }
+
+    /// A world with the card resources and a synced runtime for `cards`.
+    fn card_surface(cards: Vec<CpuiCardRect>, config: CpuiCardsConfig) -> World {
+        card_surface_in(cards, config, Window::default())
+    }
+
+    fn card_surface_in(cards: Vec<CpuiCardRect>, config: CpuiCardsConfig, window: Window) -> World {
+        let mut world = World::new();
+        world.insert_resource(Assets::<Image>::default());
+        world.insert_resource(CpuiCardLayout { cards });
+        world.insert_resource(config);
+        world.insert_resource(CpuiCardInputState::default());
+        world.insert_resource(CpuiCardDirty::default());
+        world.insert_resource(CpuiPatch::default());
+        world.spawn((window, PrimaryWindow));
+        sync_cards(&mut world);
+        world
+    }
+
+    /// The window-space point of a painted or transparent pixel inside card 0.
+    fn card_snapshot_point(world: &World, painted: bool) -> Vec2 {
+        let runtime = world.non_send::<CpuiCardsRuntime>();
+        let snapshot = runtime.target.snapshot();
+        let (x0, y0, w, h) = card_pixels(runtime.cards[0], runtime.backing, runtime.scale);
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                let alpha = snapshot.pixels[(y * snapshot.width + x) as usize] >> 24;
+                if (alpha > 0) == painted {
+                    return Vec2::new(
+                        runtime.backing.x + (x as f32 + 0.5) / runtime.scale,
+                        runtime.backing.y + (y as f32 + 0.5) / runtime.scale,
+                    );
+                }
+            }
+        }
+        panic!(
+            "the card has no {} pixel",
+            if painted { "painted" } else { "transparent" }
+        );
+    }
+
+    fn card_node_pickable(world: &World, index: usize) -> Pickable {
+        let runtime = world.non_send::<CpuiCardsRuntime>();
+        *world
+            .get::<Pickable>(runtime.card_nodes[index])
+            .expect("the card node is pickable")
+    }
+
+    fn card_node_position(world: &World, index: usize) -> (Val, Val) {
+        let runtime = world.non_send::<CpuiCardsRuntime>();
+        let node = world
+            .get::<Node>(runtime.card_nodes[index])
+            .expect("the card node exists");
+        (node.left, node.top)
     }
 
     #[test]
@@ -2001,6 +2238,7 @@ mod tests {
             window_stable_frames: 0,
             scale: 1.0,
             camera: None,
+            viewport_origin: Vec2::ZERO,
             config: CpuiCardsConfig::default(),
             cards: Vec::new(),
             card_nodes: Vec::new(),
@@ -2098,5 +2336,251 @@ mod tests {
         assert!(dirty.take());
         assert!(!dirty.is_dirty());
         assert!(!dirty.take());
+    }
+
+    #[test]
+    fn per_card_pickable_controls_blocking() {
+        let cards = vec![
+            card(10.0, 10.0, 100.0, 100.0),
+            card(200.0, 10.0, 100.0, 100.0).pickable(false),
+            card(10.0, 200.0, 100.0, 100.0),
+        ];
+        let mut world = card_surface(cards, CpuiCardsConfig::default());
+        assert_eq!(card_node_pickable(&world, 0), Pickable::default());
+        assert_eq!(card_node_pickable(&world, 1), Pickable::IGNORE);
+        assert_eq!(card_node_pickable(&world, 2), Pickable::default());
+
+        // A relayout applies a changed per-card value to the existing node.
+        world.resource_mut::<CpuiCardLayout>().cards[0] =
+            card(10.0, 10.0, 100.0, 100.0).pickable(false);
+        sync_cards(&mut world);
+        assert_eq!(card_node_pickable(&world, 0), Pickable::IGNORE);
+
+        world.resource_mut::<CpuiCardLayout>().cards[0] = card(10.0, 10.0, 100.0, 100.0);
+        sync_cards(&mut world);
+        assert_eq!(card_node_pickable(&world, 0), Pickable::default());
+    }
+
+    #[test]
+    fn the_global_pickable_switch_overrides_every_card() {
+        let cards = vec![
+            card(10.0, 10.0, 100.0, 100.0),
+            card(200.0, 10.0, 100.0, 100.0), // pickable by default
+        ];
+        let config = CpuiCardsConfig {
+            pickable: false,
+            ..CpuiCardsConfig::default()
+        };
+        let world = card_surface(cards, config);
+        assert_eq!(card_node_pickable(&world, 0), Pickable::IGNORE);
+        assert_eq!(card_node_pickable(&world, 1), Pickable::IGNORE);
+    }
+
+    #[test]
+    fn the_pixel_hit_test_requires_alpha_under_the_cursor() {
+        let mut pixels = vec![0u32; 10 * 10];
+        pixels[3 * 10 + 2] = 0xff00_0000;
+        let snapshot = Snapshot {
+            width: 10,
+            height: 10,
+            pixels,
+        };
+        let cards = [card(0.0, 0.0, 10.0, 10.0)];
+        let backing = card(0.0, 0.0, 10.0, 10.0);
+        let alpha = |point: Vec2, backing, pixel_hit_test| {
+            pointer_over_cards(&cards, Some(point), backing, 1.0, &snapshot, pixel_hit_test)
+        };
+        // The one painted pixel.
+        assert!(alpha(Vec2::new(2.5, 3.5), backing, true));
+        // A transparent pixel inside the card.
+        assert!(!alpha(Vec2::new(5.5, 5.5), backing, true));
+        // The default rectangle test ignores alpha.
+        assert!(alpha(Vec2::new(5.5, 5.5), backing, false));
+        // Outside every card, and with no cursor.
+        assert!(!alpha(Vec2::new(10.5, 5.5), backing, false));
+        assert!(!pointer_over_cards(
+            &cards, None, backing, 1.0, &snapshot, false
+        ));
+        // The snapshot is in backing-local pixels: a backing offset moves the
+        // window point that samples the painted pixel.
+        assert!(alpha(Vec2::new(2.5, 3.5), card(0.0, 0.0, 10.0, 10.0), true));
+        assert!(!alpha(
+            Vec2::new(2.5, 3.5),
+            card(1.0, 0.0, 10.0, 10.0),
+            true
+        ));
+    }
+
+    #[test]
+    fn pointer_over_card_requires_a_painted_pixel() {
+        let cards = vec![card(10.0, 10.0, 100.0, 100.0)];
+        let mut world = World::new();
+        world.insert_resource(Assets::<Image>::default());
+        world.insert_resource(CpuiCardLayout { cards });
+        world.insert_resource(CpuiCardsConfig {
+            pixel_hit_test: true,
+            ..CpuiCardsConfig::default()
+        });
+        world.insert_resource(CpuiCardInputState::default());
+        world.insert_resource(CpuiCardDirty::default());
+        world.insert_resource(CpuiPatch::default());
+        world.insert_resource(ButtonInput::<MouseButton>::default());
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.insert_resource(AccumulatedMouseScroll::default());
+        world.init_resource::<Messages<KeyboardInput>>();
+        world.init_resource::<Messages<Ime>>();
+        let window = world.spawn((Window::default(), PrimaryWindow)).id();
+        sync_cards(&mut world);
+
+        let draw = |world: &mut World| {
+            world
+                .run_system_once(|mut cards: CpuiCardContext| {
+                    cards.frame(|ui, _| {
+                        ui.button("Hello");
+                    });
+                })
+                .expect("the card frame runs");
+        };
+        // The first frame paints the button; the hit test samples the snapshot
+        // from before it, so the assertions below need one more frame each.
+        draw(&mut world);
+        let painted = card_snapshot_point(&world, true);
+        let transparent = card_snapshot_point(&world, false);
+
+        world
+            .get_mut::<Window>(window)
+            .expect("the primary window")
+            .set_cursor_position(Some(painted));
+        draw(&mut world);
+        assert!(world.resource::<CpuiCardInputState>().pointer_over_card);
+
+        world
+            .get_mut::<Window>(window)
+            .expect("the primary window")
+            .set_cursor_position(Some(transparent));
+        draw(&mut world);
+        assert!(!world.resource::<CpuiCardInputState>().pointer_over_card);
+
+        // Without the pixel test the whole card rectangle owns the pointer.
+        world
+            .get_resource_mut::<CpuiCardsConfig>()
+            .expect("the card config")
+            .pixel_hit_test = false;
+        draw(&mut world);
+        assert!(world.resource::<CpuiCardInputState>().pointer_over_card);
+    }
+
+    #[test]
+    fn pixel_hit_test_ignores_transparent_card_pixels() {
+        let cards = vec![card(10.0, 10.0, 100.0, 100.0)];
+        let mut world = card_surface(
+            cards,
+            CpuiCardsConfig {
+                pixel_hit_test: true,
+                ..CpuiCardsConfig::default()
+            },
+        );
+        {
+            let runtime = &mut *world.non_send_mut::<CpuiCardsRuntime>();
+            let mut app = PaintedCard;
+            runtime.ctx.frame(&mut runtime.target, &mut app);
+        }
+        let painted = card_snapshot_point(&world, true);
+        let transparent = card_snapshot_point(&world, false);
+        let window = world
+            .query_filtered::<Entity, With<PrimaryWindow>>()
+            .single(&world)
+            .expect("the primary window");
+
+        world
+            .get_mut::<Window>(window)
+            .expect("the primary window")
+            .set_cursor_position(Some(transparent));
+        sync_cards(&mut world);
+        assert_eq!(card_node_pickable(&world, 0), Pickable::IGNORE);
+
+        world
+            .get_mut::<Window>(window)
+            .expect("the primary window")
+            .set_cursor_position(Some(painted));
+        sync_cards(&mut world);
+        assert_eq!(card_node_pickable(&world, 0), Pickable::default());
+
+        // Turning the pixel test off restores rectangle picking.
+        world
+            .get_resource_mut::<CpuiCardsConfig>()
+            .expect("the card config")
+            .pixel_hit_test = false;
+        world
+            .get_mut::<Window>(window)
+            .expect("the primary window")
+            .set_cursor_position(Some(transparent));
+        sync_cards(&mut world);
+        assert_eq!(card_node_pickable(&world, 0), Pickable::default());
+    }
+
+    #[test]
+    fn the_ui_camera_viewport_offsets_card_nodes() {
+        let mut world = card_surface(
+            vec![card(100.0, 50.0, 200.0, 100.0)],
+            CpuiCardsConfig::default(),
+        );
+        // No camera: the nodes sit at the window-space card rectangle.
+        assert_eq!(
+            card_node_position(&world, 0),
+            (Val::Px(100.0), Val::Px(50.0))
+        );
+
+        // Bevy lays UI out relative to the camera viewport, so the nodes move
+        // by its origin while the card layout stays window-space.
+        world.spawn((
+            IsDefaultUiCamera,
+            Camera {
+                viewport: Some(Viewport {
+                    physical_position: UVec2::new(40, 20),
+                    physical_size: UVec2::new(400, 300),
+                    ..default()
+                }),
+                ..default()
+            },
+        ));
+        sync_cards(&mut world);
+        assert_eq!(
+            card_node_position(&world, 0),
+            (Val::Px(60.0), Val::Px(30.0))
+        );
+        assert_eq!(
+            world.resource::<CpuiCardLayout>().cards[0],
+            card(100.0, 50.0, 200.0, 100.0),
+            "the card layout stays in window space"
+        );
+    }
+
+    #[test]
+    fn the_viewport_origin_uses_the_window_scale_factor() {
+        let mut window = Window::default();
+        window.resolution.set_scale_factor(2.0);
+        let mut world = card_surface_in(
+            vec![card(100.0, 50.0, 200.0, 100.0)],
+            CpuiCardsConfig::default(),
+            window,
+        );
+        world.spawn((
+            IsDefaultUiCamera,
+            Camera {
+                viewport: Some(Viewport {
+                    physical_position: UVec2::new(40, 20),
+                    physical_size: UVec2::new(400, 300),
+                    ..default()
+                }),
+                ..default()
+            },
+        ));
+        sync_cards(&mut world);
+        // 40, 20 physical at a scale factor of 2 is a 20, 10 logical origin.
+        assert_eq!(
+            card_node_position(&world, 0),
+            (Val::Px(80.0), Val::Px(40.0))
+        );
     }
 }

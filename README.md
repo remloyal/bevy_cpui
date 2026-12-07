@@ -139,7 +139,9 @@ survive. Cards are Bevy UI nodes with `GlobalZIndex(config.z_index + index)`.
 
 - Pointer position, primary press/release/hold, secondary press,
   middle/back/forward buttons and the wheel are forwarded inside the backing;
-  presses and buttons need the pointer over a card. A fast click that reports
+  presses and buttons need the pointer over a card. With `pixel_hit_test`,
+  they need a painted pixel under the pointer instead, and a card under a
+  transparent pixel stops blocking Bevy picking. A fast click that reports
   press and release in one update is deferred by one frame.
 - Keyboard shortcuts, editing keys, typed text, paste and IME are forwarded
   while CPUI has text focus, or while the pointer is over a card and
@@ -226,7 +228,8 @@ call `CpuiCardDirty::mark()` when that state changes, or leave `idle_skip` off.
 | `scale_override` | `None` | Render at this scale instead of the window scale factor. |
 | `theme` | dark | CPUI theme used when the context is created. |
 | `z_index` | `10` | Base z-index of the card nodes. |
-| `pickable` | `true` | Block Bevy picking over each whole card rectangle. |
+| `pickable` | `true` | Block Bevy picking over each card rectangle that is itself pickable. |
+| `pixel_hit_test` | `false` | Hit-test painted pixels at the pointer for card ownership and picking. |
 | `keyboard_over_pointer` | `true` | Forward keys while hovering, not only on text focus. |
 | `idle_skip` | `false` | Skip CPUI frames while the cards are idle; see Change detection. |
 
@@ -298,9 +301,11 @@ so `cpui::App::ui` can run twice there; keep its side effects idempotent.
 - Animating card rectangles so that the backing moves or resizes (for example
   dragging the edge of the only card) rebuilds the CPUI context every frame.
   Keep the card union stable during animations, or use a full-window card.
-- Card picking covers the whole rectangle; there is no per-pixel alpha hit test.
-  Set `CpuiCardsConfig::pickable = false` when another layer should receive the
-  pointer.
+- Card picking covers the whole rectangle by default. Set a card's
+  `CpuiCardRect::pickable` to `false`, or `CpuiCardsConfig::pickable` for every
+  card, when another layer should receive the pointer. `pixel_hit_test` adds a
+  per-pixel alpha test at the pointer, but it samples the composited backing:
+  overlapping cards cannot attribute a painted pixel to one card.
 - The card target does not install a CPUI waker; use `WinitSettings::continuous`
   for tooltips/transitions in a low-power or reactive window. With `idle_skip`
   on, also call `CpuiCardDirty::mark()` from your own waker or background task.
@@ -344,11 +349,13 @@ CPUI fits tool-style sidebars, inspectors and HUD cards. It is not a fit for
 - `MouseButton::Right` (not `Secondary`).
 - `Commands` has no `insert_non_send_resource`; the card plugin creates its
   CPUI runtime from an exclusive `Sync` system with `World::insert_non_send`.
-- The card surface assumes the UI camera's viewport starts at the window
-  origin. With an offset viewport, the card nodes are laid out relative to the
-  viewport while `CpuiCardLayout` and pointer positions are window-space; the
-  plugin does not convert between them. Keep the UI camera's viewport at the
-  window origin when using cards.
+- The card nodes are placed relative to the UI camera's viewport: the plugin
+  reads `Camera::viewport` (from the `IsDefaultUiCamera` camera when
+  `CpuiCardTarget::camera` is `None`) and subtracts its physical origin,
+  divided by the window scale factor, from the node `left`/`top`.
+  `CpuiCardLayout`, pointer positions, the backing and `frame.window` stay in
+  window space. The plugin does not clip a viewport smaller than the window;
+  Bevy's UI clipping applies.
 - Add `CpuiCardsPlugin`/`CpuiPlugin` after `DefaultPlugins`. The texture patch
   pipeline is registered when the plugin is built, which needs the `RenderApp`.
 - `Cargo.toml` turns Bevy's default features off. The crate enables only what it
