@@ -1,6 +1,6 @@
 [package]
 name = "bevy_cpui"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -47,10 +47,9 @@ bevy = { version = "0.20", default-features = false, features = [
     "ui_picking",
     "system_clipboard",
 ] }
-# Pinned to the upstream revision that exposes `Offscreen::with_fonts`,
-# `Offscreen::transparent` and `Ui::clear_focus`; switch back to the crates.io
-# release once it ships.
-cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "fa222f350987e4fd910cd2cfb78ae27566ea4bd9" }
+# Pinned to the 0.2.0 tag (`Offscreen::with_fonts`, `Offscreen::transparent`,
+# `Ui::clear_focus` and the 0.2 API).
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "e87a56d5b0e1ad6daf0d057b7a263a1233654457" }
 
 [[example]]
 name = "panel_demo"

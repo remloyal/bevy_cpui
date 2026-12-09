@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "bevy_cpui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bevy",
  "cpui",
@@ -2169,8 +2169,8 @@ dependencies = [
 
 [[package]]
 name = "cpui"
-version = "0.1.4"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=fa222f350987e4fd910cd2cfb78ae27566ea4bd9#fa222f350987e4fd910cd2cfb78ae27566ea4bd9"
+version = "0.2.0"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=e87a56d5b0e1ad6daf0d057b7a263a1233654457#e87a56d5b0e1ad6daf0d057b7a263a1233654457"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_winit 0.34.2",
@@ -2190,6 +2190,8 @@ dependencies = [
  "wayland-protocols",
  "web-sys",
  "web-time",
+ "windows",
+ "windows-core",
  "windows-sys 0.59.0",
  "winit",
  "x11rb",
@@ -2197,13 +2199,13 @@ dependencies = [
 
 [[package]]
 name = "cpui-icons"
-version = "0.1.4"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=fa222f350987e4fd910cd2cfb78ae27566ea4bd9#fa222f350987e4fd910cd2cfb78ae27566ea4bd9"
+version = "0.2.0"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=e87a56d5b0e1ad6daf0d057b7a263a1233654457#e87a56d5b0e1ad6daf0d057b7a263a1233654457"
 
 [[package]]
 name = "cpui-render"
-version = "0.1.4"
-source = "git+https://github.com/DEEIX-AI/cpui?rev=fa222f350987e4fd910cd2cfb78ae27566ea4bd9#fa222f350987e4fd910cd2cfb78ae27566ea4bd9"
+version = "0.2.0"
+source = "git+https://github.com/DEEIX-AI/cpui?rev=e87a56d5b0e1ad6daf0d057b7a263a1233654457#e87a56d5b0e1ad6daf0d057b7a263a1233654457"
 dependencies = [
  "fontconfig",
  "harfrust 0.16.2",
@@ -2219,6 +2221,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "skrifa 0.50.0",
  "softbuffer",
+ "sys-locale",
  "unicode-bidi",
  "unicode-properties",
  "unicode-segmentation",
